@@ -1,0 +1,30 @@
+# Example declarative TOML workflow for android-dma-rs
+# Validate without side effects:
+#   android-dma-rs script-check examples/workflow.toml
+# Execute under explicit safety tier:
+#   android-dma-rs script-run examples/workflow.toml --allow-tier T1
+
+version = 1
+target_pid = 12345
+io_mode = "auto"
+
+[[step]]
+action = "maps"
+writable_only = true
+
+[[step]]
+action = "scan_exact"
+writable_only = true
+max_hits = 32
+[step.query]
+kind = "value"
+align = 4
+[step.query.value]
+type = "i32"
+value = 100
+
+[[step]]
+action = "scan_xor"
+plain = 999
+key = 1513920785
+max_hits = 16
