@@ -1,0 +1,156 @@
+//! Android/Linux DMA-BUF heap discovery and owned-buffer diagnostics.
+//! This crate never opens process memory and never exposes physical addresses.
+
+use dma_buf::DmaBuf;
+use dma_heap::{Heap, HeapKind};
+use serde::Serialize;
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+};
+use thiserror::Error;
+
+pub const DEFAULT_HEAP_ROOT: &str = "/dev/dma_heap";
+const MAX_PROBE_BYTES: usize = 64 * 1024 * 1024;
+
+#[derive(Debug, Error)]
+pub enum Error {
+    #[error("I/O error: {0}")]
+    Io(#[from] io::Error),
+    #[error("heap root is not a directory: {0}")]
+    InvalidRoot(PathBuf),
+    #[error("probe size must be between 1 and {MAX_PROBE_BYTES} bytes")]
+    InvalidSize,
+    #[error("DMA-BUF access failed: {0}")]
+    Buffer(#[from] dma_buf::BufferError),
+    #[error(
+        "buffer verification failed at byte {index}: expected {expected:#04x}, got {actual:#04x}"
+    )]
+    Verification {
+        index: usize,
+        expected: u8,
+        actual: u8,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct HeapInfo {
+    pub name: String,
+    pub path: PathBuf,
+    pub readable: bool,
+    pub writable: bool,
+    pub security_sensitive: bool,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct ProbeReport {
+    pub heap: PathBuf,
+    pub requested_bytes: usize,
+    pub pattern: u8,
+    pub verified: bool,
+}
+
+pub fn list_heaps(root: impl AsRef<Path>) -> Result<Vec<HeapInfo>, Error> {
+    let root = root.as_ref();
+    if !root.is_dir() {
+        return Err(Error::InvalidRoot(root.to_path_buf()));
+    }
+    let mut heaps = Vec::new();
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        let ty = entry.file_type()?;
+        if !(ty.is_char_device() || ty.is_file()) {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let lower = name.to_ascii_lowercase();
+        heaps.push(HeapInfo {
+            path: entry.path(),
+            readable: fs::File::open(entry.path()).is_ok(),
+            writable: fs::OpenOptions::new()
+                .write(true)
+                .open(entry.path())
+                .is_ok(),
+            security_sensitive: lower.contains("secure")
+                || lower.contains("qseecom")
+                || lower.contains("protected"),
+            name,
+        });
+    }
+    heaps.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(heaps)
+}
+
+/// Allocate from a caller-selected heap and verify CPU mapping/cache-sync on this owned buffer.
+/// Security-sensitive heaps are intentionally rejected by the CLI, but the library keeps policy
+/// with the caller because vendor heap naming is not standardized.
+pub fn probe_owned_buffer(
+    path: impl AsRef<Path>,
+    size: usize,
+    pattern: u8,
+) -> Result<ProbeReport, Error> {
+    if size == 0 || size > MAX_PROBE_BYTES {
+        return Err(Error::InvalidSize);
+    }
+    let path = path.as_ref().to_path_buf();
+    let heap = Heap::new(HeapKind::Custom(path.clone()))?;
+    let fd = heap.allocate(size)?;
+    let mut mapped = DmaBuf::from(fd).memory_map()?;
+    mapped.write(
+        |bytes, value| {
+            bytes[..size].fill(value.unwrap_or(0));
+            Ok(())
+        },
+        Some(pattern),
+    )?;
+    mapped.read(
+        |bytes, value| {
+            let expected = value.unwrap_or(0);
+            if let Some((index, actual)) = bytes[..size]
+                .iter()
+                .copied()
+                .enumerate()
+                .find(|(_, b)| *b != expected)
+            {
+                return Err(Box::new(Error::Verification {
+                    index,
+                    expected,
+                    actual,
+                }) as Box<dyn std::error::Error>);
+            }
+            Ok(())
+        },
+        Some(pattern),
+    )?;
+    Ok(ProbeReport {
+        heap: path,
+        requested_bytes: size,
+        pattern,
+        verified: true,
+    })
+}
+
+#[cfg(unix)]
+use std::os::unix::fs::FileTypeExt;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn rejects_size() {
+        assert!(matches!(
+            probe_owned_buffer("/none", 0, 0),
+            Err(Error::InvalidSize)
+        ));
+    }
+    #[test]
+    fn rejects_non_directory() {
+        let f = tempfile::NamedTempFile::new().unwrap();
+        assert!(matches!(list_heaps(f.path()), Err(Error::InvalidRoot(_))));
+    }
+    #[test]
+    fn lists_empty_directory() {
+        let d = tempfile::tempdir().unwrap();
+        assert!(list_heaps(d.path()).unwrap().is_empty());
+    }
+}
