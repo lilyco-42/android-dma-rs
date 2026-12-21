@@ -56,3 +56,19 @@ See [`docs/research.md`](docs/research.md) for the build-vs-buy decision and [`d
 ## License
 
 `MIT OR Apache-2.0`. Vendored components retain their own license and notices.
+
+## Local diagnostic plans
+
+`android-dma-rs check examples/system.toml` validates syntax, paths and limits without opening heaps. `android-dma-rs run examples/system.toml` executes the plan in order, stopping on the first error. Only character devices directly under `/dev/dma_heap` can be probed; custom roots are for listing only. Permission flags are access hints, not allocation guarantees.
+
+Version 1 accepts `repeat`, optional `interval_ms` (0–1000 between rounds), and one or more `[[probe]]` entries with `heap`, `bytes`, `pattern`. Limits: 64 KiB input, 64 probes total, 64 MiB per probe and 256 MiB cumulative requested bytes. No shell commands.
+
+`cargo run --features lilyco --bin android-dma-lilyco -- --schema` exports the optional router schema. `list`, `policy`, `maps`, and `elf_offset` are `T0` (`ReadOnly`); `probe` and `scan_i32` are `T1` (`Confirm`); `mem_write` is `T2` (`Token`); `inject_so` is `T3` (`NeverAuto`).
+
+## Workspace crates & mature ecosystem dependencies
+
+- `android-dma-rs`: DMA-BUF heap discovery/loopback (`dma-heap`, `dma-buf`), `clap` CLI, and optional `lilyco` typed router adapter.
+- `crates/dma-proc`: `/proc/<pid>/maps` parser (`procfs-core`), cross-process memory I/O (`nix::sys::uio::{process_vm_readv, process_vm_writev}` + `/proc/<pid>/mem` fallback), and ELF `PT_LOAD` load-bias/offset/symbol resolver (`object`, `hex`).
+- `crates/dma-scan`: Exact/AOB (`memchr`, `rayon`, `byteorder`), fuzzy with undo, XOR (known/adjacent/differential), encrypted correlation/paired/affine, and multi-level pointer chain scanner with snapshot restart revalidation.
+- `crates/dma-inject`: Local Rust `cdylib` loader (`libloading`), remote `dlopen` planner & `ptrace` injector (`nix::sys::ptrace`, `nix::sys::wait`), monotonic time-scaling hook engine + AArch64 trampoline (`--features preload-shim` builds `libdma_inject.so`).
+- `crates/dma-script`: Declarative TOML workflow engine (`toml`, `serde`, `hex`) with T0–T3 policy enforcement and Linux capability inspection (`caps`, `nix`).

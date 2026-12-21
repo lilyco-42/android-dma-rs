@@ -1,0 +1,20 @@
+[package]
+name = "dma-script"
+description = "Declarative TOML workflow engine and T0-T3 safety-tier policy gate (caps + nix) for android-dma-rs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+caps.workspace = true
+dma-proc.workspace = true
+dma-scan.workspace = true
+dma-inject.workspace = true
+hex.workspace = true
+nix.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+thiserror.workspace = true

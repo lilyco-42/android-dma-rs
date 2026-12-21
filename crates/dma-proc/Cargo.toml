@@ -1,0 +1,16 @@
+[package]
+name = "dma-proc"
+description = "Android/Linux /proc/<pid>/maps parser (procfs-core), process_vm_readv/writev I/O (nix), and ELF load bias/offset resolver (object)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+hex.workspace = true
+nix.workspace = true
+object.workspace = true
+procfs-core.workspace = true
+serde.workspace = true
+thiserror.workspace = true
