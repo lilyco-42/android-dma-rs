@@ -1,0 +1,23 @@
+[package]
+name = "android-dma-rs"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+description = "Safe Android/Linux DMA-BUF heap discovery and owned-buffer diagnostics"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/lilyco-42/android-dma-rs"
+keywords = ["android", "linux", "dma-buf", "dma-heap"]
+categories = ["os::linux-apis", "hardware-support"]
+
+[dependencies]
+dma-buf = "=0.5.0"
+dma-heap = "=0.4.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+
+[dev-dependencies]
+tempfile = "3"
+
+[patch.crates-io]
+dma-heap = { path = "vendor/dma-heap" }
