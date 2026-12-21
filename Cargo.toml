@@ -4,6 +4,7 @@ members = [
     "crates/dma-proc",
     "crates/dma-scan",
     "crates/dma-inject",
+    "crates/dma-time-shim",
     "crates/dma-script",
     "crates/dma-server",
 ]
@@ -36,6 +37,7 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal
 toml = { version = "1", default-features = false, features = ["std", "serde", "parse"] }
 tower-http = { version = "0.6", features = ["cors", "fs"] }
 utoipa = { version = "5", features = ["axum_extras"] }
+utoipa-scalar = { version = "0.3", features = ["axum"] }
 dma-proc = { path = "crates/dma-proc" }
 dma-scan = { path = "crates/dma-scan" }
 dma-inject = { path = "crates/dma-inject" }

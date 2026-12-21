@@ -1,18 +1,11 @@
 [package]
 name = "dma-inject"
-description = "Dynamic Rust cdylib loader (libloading), ptrace remote call planner/injector (nix), and time syscall/library hooks for Android ARM64/Linux"
+description = "Dynamic Rust cdylib loader (libloading), ptrace remote call planner/injector (nix), and time-scaling engine for Android ARM64/Linux"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-
-[lib]
-crate-type = ["rlib", "cdylib"]
-
-[features]
-default = []
-preload-shim = []
 
 [dependencies]
 dma-proc.workspace = true
