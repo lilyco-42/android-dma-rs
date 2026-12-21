@@ -11,10 +11,12 @@ use std::{
 use thiserror::Error;
 
 pub const DEFAULT_HEAP_ROOT: &str = "/dev/dma_heap";
-const MAX_PROBE_BYTES: usize = 64 * 1024 * 1024;
+pub const MAX_PROBE_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Debug, Error)]
 pub enum Error {
+    #[error("expected a non-protected character device directly under {DEFAULT_HEAP_ROOT}: {0}")]
+    InvalidHeap(PathBuf),
     #[error("I/O error: {0}")]
     Io(#[from] io::Error),
     #[error("heap root is not a directory: {0}")]
@@ -59,21 +61,15 @@ pub fn list_heaps(root: impl AsRef<Path>) -> Result<Vec<HeapInfo>, Error> {
     for entry in fs::read_dir(root)? {
         let entry = entry?;
         let ty = entry.file_type()?;
-        if !(ty.is_char_device() || ty.is_file()) {
+        if !ty.is_char_device() {
             continue;
         }
         let name = entry.file_name().to_string_lossy().into_owned();
-        let lower = name.to_ascii_lowercase();
         heaps.push(HeapInfo {
             path: entry.path(),
-            readable: fs::File::open(entry.path()).is_ok(),
-            writable: fs::OpenOptions::new()
-                .write(true)
-                .open(entry.path())
-                .is_ok(),
-            security_sensitive: lower.contains("secure")
-                || lower.contains("qseecom")
-                || lower.contains("protected"),
+            readable: rustix::fs::access(entry.path(), rustix::fs::Access::READ_OK).is_ok(),
+            writable: rustix::fs::access(entry.path(), rustix::fs::Access::WRITE_OK).is_ok(),
+            security_sensitive: protected(&name),
             name,
         });
     }
@@ -82,8 +78,6 @@ pub fn list_heaps(root: impl AsRef<Path>) -> Result<Vec<HeapInfo>, Error> {
 }
 
 /// Allocate from a caller-selected heap and verify CPU mapping/cache-sync on this owned buffer.
-/// Security-sensitive heaps are intentionally rejected by the CLI, but the library keeps policy
-/// with the caller because vendor heap naming is not standardized.
 pub fn probe_owned_buffer(
     path: impl AsRef<Path>,
     size: usize,
@@ -93,6 +87,10 @@ pub fn probe_owned_buffer(
         return Err(Error::InvalidSize);
     }
     let path = path.as_ref().to_path_buf();
+    validate_heap(&path)?;
+    if !fs::symlink_metadata(&path)?.file_type().is_char_device() {
+        return Err(Error::InvalidHeap(path));
+    }
     let heap = Heap::new(HeapKind::Custom(path.clone()))?;
     let fd = heap.allocate(size)?;
     let mut mapped = DmaBuf::from(fd).memory_map()?;
@@ -153,4 +151,26 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         assert!(list_heaps(d.path()).unwrap().is_empty());
     }
+}
+
+#[cfg(feature = "lilyco")]
+pub mod lilyco_adapter;
+
+pub mod plan;
+fn protected(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    ["secure", "qseecom", "protected"]
+        .iter()
+        .any(|s| lower.contains(s))
+}
+fn validate_heap(path: &Path) -> Result<(), Error> {
+    if path.parent() != Some(Path::new(DEFAULT_HEAP_ROOT))
+        || !path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| !protected(n) && !n.contains('\0'))
+    {
+        return Err(Error::InvalidHeap(path.into()));
+    }
+    Ok(())
 }
