@@ -15,5 +15,6 @@ jobs:
           components: rustfmt, clippy
       - run: cargo fmt --check
       - run: cargo test --locked
-      - run: cargo clippy --locked --all-targets -- -D warnings
-      - run: cargo check --locked --target aarch64-linux-android
+      - run: cargo test --locked --all-features
+      - run: cargo clippy --all-features --locked --all-targets -- -D warnings
+      - run: cargo check --all-features --locked --target aarch64-linux-android

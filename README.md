@@ -56,3 +56,11 @@ See [`docs/research.md`](docs/research.md) for the build-vs-buy decision and [`d
 ## License
 
 `MIT OR Apache-2.0`. Vendored components retain their own license and notices.
+
+## Local diagnostic plans
+
+`android-dma-rs check examples/system.toml` validates syntax, paths and limits without opening heaps. `android-dma-rs run examples/system.toml` executes the plan in order, stopping on the first error. Only character devices directly under `/dev/dma_heap` can be probed; custom roots are for listing only. Permission flags are access hints, not allocation guarantees.
+
+Version 1 accepts `repeat`, optional `interval_ms` (0–1000 between rounds), and one or more `[[probe]]` entries with `heap`, `bytes`, `pattern`. Limits: 64 KiB input, 64 probes total, 64 MiB per probe and 256 MiB cumulative requested bytes. No shell commands.
+
+`cargo run --features lilyco --bin android-dma-lilyco -- --schema` exports the optional router schema. `list` is read-only; `probe` is denied by default. Plans run only through the native CLI.

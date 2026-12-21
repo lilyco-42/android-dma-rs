@@ -15,9 +15,32 @@ dma-heap = "=0.4.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
+toml = { version = "1", default-features = false, features = ["std", "serde", "parse"] }
+rustix = { version = "1", features = ["fs"] }
 
 [dev-dependencies]
 tempfile = "3"
 
 [patch.crates-io]
 dma-heap = { path = "vendor/dma-heap" }
+
+[dependencies.lilyco]
+git = "https://github.com/Lyco-team/lilyco"
+rev = "b34186f7fc5cf0bf6e3638d8a22e329b4376f255"
+default-features = false
+optional = true
+
+[dependencies.schemars]
+version = "1.2"
+default-features = false
+features = ["derive"]
+optional = true
+
+[features]
+default = []
+lilyco = ["dep:lilyco", "dep:schemars"]
+
+[[bin]]
+name = "android-dma-lilyco"
+path = "src/bin/android-dma-lilyco.rs"
+required-features = ["lilyco"]

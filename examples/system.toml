@@ -1,0 +1,8 @@
+version = 1
+repeat = 2
+interval_ms = 50
+
+[[probe]]
+heap = "/dev/dma_heap/system"
+bytes = 4096
+pattern = 165
