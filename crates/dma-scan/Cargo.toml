@@ -1,0 +1,17 @@
+[package]
+name = "dma-scan"
+description = "Exact, fuzzy, XOR, encrypted correlation, and multi-level pointer scanner for Android/Linux process memory"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+byteorder.workspace = true
+dma-proc.workspace = true
+memchr.workspace = true
+rayon.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
