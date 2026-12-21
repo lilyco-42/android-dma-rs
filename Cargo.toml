@@ -10,6 +10,7 @@ keywords = ["android", "linux", "dma-buf", "dma-heap"]
 categories = ["os::linux-apis", "hardware-support"]
 
 [dependencies]
+rustix = { version = "1", features = ["event"] }
 dma-buf = "=0.5.0"
 dma-heap = "=0.4.1"
 serde = { version = "1", features = ["derive"] }

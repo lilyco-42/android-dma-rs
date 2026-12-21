@@ -8,6 +8,7 @@ version = "0.1.0"
 dependencies = [
  "dma-buf",
  "dma-heap",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",

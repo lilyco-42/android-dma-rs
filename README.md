@@ -56,3 +56,35 @@ See [`docs/research.md`](docs/research.md) for the build-vs-buy decision and [`d
 ## License
 
 `MIT OR Apache-2.0`. Vendored components retain their own license and notices.
+
+## Reusable DMA-BUF
+
+```rust
+use android_dma_rs::{Access, OwnedBuffer};
+use std::time::Duration;
+let mut buf = OwnedBuffer::allocate("/dev/dma_heap/system", 4097)?;
+buf.fill(0, buf.size(), 0)?;
+buf.write(4095, &[42, 43])?;
+let device_fd = buf.export()?; // independently owned, same backing storage
+// Submit via your device API and wait for its explicit completion if needed.
+if buf.wait(Access::Read, Duration::from_secs(1))? {
+    assert_eq!(buf.read(4095, 2)?, [42, 43]);
+}
+# Ok::<(), android_dma_rs::Error>(())
+```
+
+`AsFd` borrows, `export` duplicates, `into_fd` transfers ownership. CPU access maps lazily and synchronizes each call. `unmap` releases the CPU mapping without freeing the allocation. Bounds exclude page padding. The library caller selects the trusted heap; the 64 MiB cap applies per allocation. `wait` observes implicit fences (read waits for writers, write waits for readers and writers); it does not prevent new submissions. Serialize access and handle explicit device fences separately. No hardware submission is performed by this crate.
+
+Run `cargo test --locked -- --include-ignored` on a host with an accessible system heap.
+
+## Android Adreno hardware probe
+
+Set `ANDROID_NDK` to the NDK root on Linux x86_64. Requires arm64 Android 11+, shell access to the system heap and Qualcomm OpenCL with `cl_qcom_dmabuf_host_ptr`.
+
+```sh
+bash tools/android/build.sh
+adb push target/aarch64-linux-android/debug/examples/device-probe /data/local/tmp/device-probe
+adb shell 'chmod 700 /data/local/tmp/device-probe && /data/local/tmp/device-probe'
+```
+
+This submits a GPU-only XOR kernel over two imported DMA-BUFs and checks 1 MiB plus source integrity after completion. The OpenCL event measures kernel time only. This verifies shared-buffer operation, not absence of internal driver copies or use of a particular DMA engine. NNAPI devices are listed, not executed.
