@@ -1,0 +1,5 @@
+id = "com.lilyco.android-dma"
+name = "Android DMA Workbench"
+entry = "http://127.0.0.1:8742/"
+width = 1280
+height = 840
