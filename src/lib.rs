@@ -1,8 +1,8 @@
 //! Android/Linux DMA-BUF heap discovery and owned-buffer diagnostics.
 //! This crate never opens process memory and never exposes physical addresses.
 
-use dma_buf::DmaBuf;
-use dma_heap::{Heap, HeapKind};
+mod buffer;
+pub use buffer::{Access, OwnedBuffer};
 use serde::Serialize;
 use std::{
     fs, io,
@@ -15,6 +15,8 @@ pub const MAX_PROBE_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Debug, Error)]
 pub enum Error {
+    #[error("range outside requested DMA-BUF size")]
+    Bounds,
     #[error("expected a non-protected character device directly under {DEFAULT_HEAP_ROOT}: {0}")]
     InvalidHeap(PathBuf),
     #[error("I/O error: {0}")]
@@ -83,43 +85,10 @@ pub fn probe_owned_buffer(
     size: usize,
     pattern: u8,
 ) -> Result<ProbeReport, Error> {
-    if size == 0 || size > MAX_PROBE_BYTES {
-        return Err(Error::InvalidSize);
-    }
     let path = path.as_ref().to_path_buf();
-    validate_heap(&path)?;
-    if !fs::symlink_metadata(&path)?.file_type().is_char_device() {
-        return Err(Error::InvalidHeap(path));
-    }
-    let heap = Heap::new(HeapKind::Custom(path.clone()))?;
-    let fd = heap.allocate(size)?;
-    let mut mapped = DmaBuf::from(fd).memory_map()?;
-    mapped.write(
-        |bytes, value| {
-            bytes[..size].fill(value.unwrap_or(0));
-            Ok(())
-        },
-        Some(pattern),
-    )?;
-    mapped.read(
-        |bytes, value| {
-            let expected = value.unwrap_or(0);
-            if let Some((index, actual)) = bytes[..size]
-                .iter()
-                .copied()
-                .enumerate()
-                .find(|(_, b)| *b != expected)
-            {
-                return Err(Box::new(Error::Verification {
-                    index,
-                    expected,
-                    actual,
-                }) as Box<dyn std::error::Error>);
-            }
-            Ok(())
-        },
-        Some(pattern),
-    )?;
+    let mut buffer = OwnedBuffer::allocate(&path, size)?;
+    buffer.fill(0, size, pattern)?;
+    buffer.verify(pattern)?;
     Ok(ProbeReport {
         heap: path,
         requested_bytes: size,
@@ -170,6 +139,9 @@ fn validate_heap(path: &Path) -> Result<(), Error> {
             .and_then(|n| n.to_str())
             .is_some_and(|n| !protected(n) && !n.contains('\0'))
     {
+        return Err(Error::InvalidHeap(path.into()));
+    }
+    if !fs::symlink_metadata(path)?.file_type().is_char_device() {
         return Err(Error::InvalidHeap(path.into()));
     }
     Ok(())
