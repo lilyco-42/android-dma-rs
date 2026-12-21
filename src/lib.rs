@@ -1,8 +1,8 @@
 //! Android/Linux DMA-BUF heap discovery and owned-buffer diagnostics.
 //! This crate never opens process memory and never exposes physical addresses.
 
-use dma_buf::DmaBuf;
-use dma_heap::{Heap, HeapKind};
+mod buffer;
+pub use buffer::{Access, OwnedBuffer};
 use serde::Serialize;
 use std::{
     fs, io,
@@ -15,6 +15,8 @@ const MAX_PROBE_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Debug, Error)]
 pub enum Error {
+    #[error("range outside requested DMA-BUF size")]
+    Bounds,
     #[error("I/O error: {0}")]
     Io(#[from] io::Error),
     #[error("heap root is not a directory: {0}")]
@@ -89,39 +91,10 @@ pub fn probe_owned_buffer(
     size: usize,
     pattern: u8,
 ) -> Result<ProbeReport, Error> {
-    if size == 0 || size > MAX_PROBE_BYTES {
-        return Err(Error::InvalidSize);
-    }
     let path = path.as_ref().to_path_buf();
-    let heap = Heap::new(HeapKind::Custom(path.clone()))?;
-    let fd = heap.allocate(size)?;
-    let mut mapped = DmaBuf::from(fd).memory_map()?;
-    mapped.write(
-        |bytes, value| {
-            bytes[..size].fill(value.unwrap_or(0));
-            Ok(())
-        },
-        Some(pattern),
-    )?;
-    mapped.read(
-        |bytes, value| {
-            let expected = value.unwrap_or(0);
-            if let Some((index, actual)) = bytes[..size]
-                .iter()
-                .copied()
-                .enumerate()
-                .find(|(_, b)| *b != expected)
-            {
-                return Err(Box::new(Error::Verification {
-                    index,
-                    expected,
-                    actual,
-                }) as Box<dyn std::error::Error>);
-            }
-            Ok(())
-        },
-        Some(pattern),
-    )?;
+    let mut buffer = OwnedBuffer::allocate(&path, size)?;
+    buffer.fill(0, size, pattern)?;
+    buffer.verify(pattern)?;
     Ok(ProbeReport {
         heap: path,
         requested_bytes: size,
