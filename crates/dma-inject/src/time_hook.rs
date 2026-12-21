@@ -99,6 +99,17 @@ struct TimeScaleInner {
     anchors: HashMap<i32, ClockAnchor>,
 }
 
+impl Default for TimeScaleController {
+    fn default() -> Self {
+        Self {
+            inner: Mutex::new(TimeScaleInner {
+                scale: 1.0,
+                anchors: HashMap::new(),
+            }),
+        }
+    }
+}
+
 impl TimeScaleController {
     pub fn new(scale: f64) -> Result<Self, InjectError> {
         validate_scale(scale)?;
@@ -181,115 +192,6 @@ pub fn encode_aarch64_abs_jump(target_addr: u64) -> [u8; 16] {
     code[4..8].copy_from_slice(&0xD61F_0200u32.to_le_bytes());
     code[8..16].copy_from_slice(&target_addr.to_le_bytes());
     code
-}
-
-#[cfg(feature = "preload-shim")]
-#[allow(clippy::unnecessary_cast)]
-mod shim {
-    use super::*;
-    use std::sync::OnceLock;
-
-    static CONTROLLER: OnceLock<TimeScaleController> = OnceLock::new();
-
-    fn controller() -> &'static TimeScaleController {
-        CONTROLLER.get_or_init(|| {
-            let scale = std::env::var("DMA_TIME_SCALE")
-                .ok()
-                .and_then(|v| v.parse::<f64>().ok())
-                .filter(|s| s.is_finite() && *s > 0.0)
-                .unwrap_or(1.0);
-            TimeScaleController::new(scale).unwrap_or_else(|_| TimeScaleController {
-                inner: Mutex::new(TimeScaleInner {
-                    scale: 1.0,
-                    anchors: HashMap::new(),
-                }),
-            })
-        })
-    }
-
-    #[no_mangle]
-    pub extern "C" fn dma_time_hook_set_scale(scale: f64) -> libc::c_int {
-        match controller().set_scale(scale) {
-            Ok(()) => 0,
-            Err(_) => -1,
-        }
-    }
-
-    type ClockGettimeFn = unsafe extern "C" fn(libc::clockid_t, *mut libc::timespec) -> libc::c_int;
-    type GettimeofdayFn =
-        unsafe extern "C" fn(*mut libc::timeval, *mut libc::c_void) -> libc::c_int;
-    type NanosleepFn =
-        unsafe extern "C" fn(*const libc::timespec, *mut libc::timespec) -> libc::c_int;
-
-    #[no_mangle]
-    pub unsafe extern "C" fn clock_gettime(
-        clk_id: libc::clockid_t,
-        tp: *mut libc::timespec,
-    ) -> libc::c_int {
-        let sym = libc::dlsym(libc::RTLD_NEXT, c"clock_gettime".as_ptr());
-        if sym.is_null() {
-            return -1;
-        }
-        let real_fn: ClockGettimeFn = std::mem::transmute(sym);
-        let rc = real_fn(clk_id, tp);
-        if rc == 0 && !tp.is_null() {
-            let cur = TimespecValue {
-                tv_sec: (*tp).tv_sec as i64,
-                tv_nsec: (*tp).tv_nsec as i64,
-            };
-            let scaled = controller().transform_clock(clk_id as i32, cur);
-            (*tp).tv_sec = scaled.tv_sec as libc::time_t;
-            (*tp).tv_nsec = scaled.tv_nsec as libc::c_long;
-        }
-        rc
-    }
-
-    #[no_mangle]
-    pub unsafe extern "C" fn gettimeofday(
-        tv: *mut libc::timeval,
-        tz: *mut libc::c_void,
-    ) -> libc::c_int {
-        let sym = libc::dlsym(libc::RTLD_NEXT, c"gettimeofday".as_ptr());
-        if sym.is_null() {
-            return -1;
-        }
-        let real_fn: GettimeofdayFn = std::mem::transmute(sym);
-        let rc = real_fn(tv, tz);
-        if rc == 0 && !tv.is_null() {
-            let cur = TimevalValue {
-                tv_sec: (*tv).tv_sec as i64,
-                tv_usec: (*tv).tv_usec as i64,
-            };
-            let scaled = controller().transform_timeval(cur);
-            (*tv).tv_sec = scaled.tv_sec as libc::time_t;
-            (*tv).tv_usec = scaled.tv_usec as libc::suseconds_t;
-        }
-        rc
-    }
-
-    #[no_mangle]
-    pub unsafe extern "C" fn nanosleep(
-        req: *const libc::timespec,
-        rem: *mut libc::timespec,
-    ) -> libc::c_int {
-        let sym = libc::dlsym(libc::RTLD_NEXT, c"nanosleep".as_ptr());
-        if sym.is_null() {
-            return -1;
-        }
-        let real_fn: NanosleepFn = std::mem::transmute(sym);
-        if req.is_null() {
-            return real_fn(req, rem);
-        }
-        let scaled = controller().transform_sleep(TimespecValue {
-            tv_sec: (*req).tv_sec as i64,
-            tv_nsec: (*req).tv_nsec as i64,
-        });
-        let adj = libc::timespec {
-            tv_sec: scaled.tv_sec as libc::time_t,
-            tv_nsec: scaled.tv_nsec as libc::c_long,
-        };
-        real_fn(&adj, rem)
-    }
 }
 
 #[cfg(test)]

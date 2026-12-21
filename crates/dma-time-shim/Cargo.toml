@@ -1,0 +1,14 @@
+[package]
+name = "dma-time-shim"
+description = "Standalone LD_PRELOAD / dlopen cdylib shim hooking clock_gettime, gettimeofday, and nanosleep"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+libc.workspace = true
