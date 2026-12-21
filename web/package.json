@@ -12,6 +12,7 @@
     "@base-ui/react": "^1.7.0",
     "@fontsource-variable/geist": "^5.3.0",
     "@lobehub/icons": "^2.42.0",
+    "@lyco-team/lilyco-ui": "^0.7.0",
     "@tanstack/react-table": "^8.21.3",
     "class-variance-authority": "^0.7.1",
     "clsx": "^2.1.1",

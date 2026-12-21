@@ -9,6 +9,7 @@ use std::path::PathBuf;
 use tower_http::cors::{Any, CorsLayer};
 use tower_http::services::ServeDir;
 use utoipa::OpenApi;
+use utoipa_scalar::{Scalar, Servable};
 
 #[derive(Debug, Clone, Default)]
 pub struct AppState {
@@ -71,6 +72,7 @@ pub fn build_router(state: AppState, static_dir: Option<PathBuf>) -> Router {
         .allow_headers(Any);
 
     let api = Router::new()
+        .merge(Scalar::with_url("/scalar", ApiDoc::openapi()))
         .route("/openapi.json", get(openapi_json))
         .route("/api/health", get(routes::health))
         .route("/api/i18n", get(routes::i18n))
@@ -111,6 +113,18 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .uri("/openapi.json")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/scalar")
                     .body(Body::empty())
                     .unwrap(),
             )

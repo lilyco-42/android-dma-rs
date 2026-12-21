@@ -38,7 +38,8 @@ export const FALLBACK_I18N: I18nBundle = {
     confirm_t1_warning: "高权限操作需要明确确认：确认允许以当前安全等级执行？",
     status_connected: "本机服务已连接",
     status_error: "请求失败",
-    openapi_link: "OpenAPI 3.1 契约",
+    openapi_link: "OpenAPI 3.1 JSON",
+    scalar_link: "Scalar 交互式 API 文档",
   },
   en: {
     app_title: "Android DMA Workbench",
@@ -77,7 +78,8 @@ export const FALLBACK_I18N: I18nBundle = {
     confirm_t1_warning: "Elevated tier requires confirmation: proceed with selected safety tier?",
     status_connected: "Local server connected",
     status_error: "Request failed",
-    openapi_link: "OpenAPI 3.1 Spec",
+    openapi_link: "OpenAPI 3.1 JSON",
+    scalar_link: "Scalar API Reference",
   },
 };
 
