@@ -1,23 +1,90 @@
-[package]
-name = "android-dma-rs"
+[workspace]
+members = [
+    ".",
+    "crates/dma-proc",
+    "crates/dma-scan",
+    "crates/dma-inject",
+    "crates/dma-script",
+]
+resolver = "2"
+
+[workspace.package]
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.85"
-description = "Safe Android/Linux DMA-BUF heap discovery and owned-buffer diagnostics"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/lilyco-42/android-dma-rs"
-keywords = ["android", "linux", "dma-buf", "dma-heap"]
-categories = ["os::linux-apis", "hardware-support"]
 
-[dependencies]
-dma-buf = "=0.5.0"
-dma-heap = "=0.4.1"
+[workspace.dependencies]
+byteorder = "1.5"
+caps = "0.5"
+clap = { version = "4.6", features = ["derive"] }
+hex = "0.4"
+libc = "0.2"
+libloading = "0.8"
+memchr = "2"
+nix = { version = "0.31", default-features = false, features = ["uio", "ptrace", "process", "signal", "user"] }
+object = { version = "0.39", default-features = false, features = ["read_core", "elf", "std"] }
+procfs-core = "0.18"
+rayon = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
+toml = { version = "1", default-features = false, features = ["std", "serde", "parse"] }
+dma-proc = { path = "crates/dma-proc" }
+dma-scan = { path = "crates/dma-scan" }
+dma-inject = { path = "crates/dma-inject" }
+dma-script = { path = "crates/dma-script" }
+
+[package]
+name = "android-dma-rs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Safe Android/Linux DMA-BUF heap discovery, process memory analysis, scanning, and instrumentation toolkit"
+license.workspace = true
+repository.workspace = true
+keywords = ["android", "linux", "dma-buf", "dma-heap", "memory-scanner"]
+categories = ["os::linux-apis", "hardware-support"]
+
+[dependencies]
+clap.workspace = true
+dma-buf = "=0.5.0"
+dma-heap = "=0.4.1"
+dma-proc.workspace = true
+dma-scan.workspace = true
+dma-inject.workspace = true
+dma-script.workspace = true
+hex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+toml.workspace = true
+rustix = { version = "1", features = ["fs"] }
 
 [dev-dependencies]
 tempfile = "3"
 
 [patch.crates-io]
 dma-heap = { path = "vendor/dma-heap" }
+
+[dependencies.lilyco]
+git = "https://github.com/Lyco-team/lilyco"
+rev = "b34186f7fc5cf0bf6e3638d8a22e329b4376f255"
+default-features = false
+optional = true
+
+[dependencies.schemars]
+version = "1.2"
+default-features = false
+features = ["derive"]
+optional = true
+
+[features]
+default = []
+lilyco = ["dep:lilyco", "dep:schemars"]
+
+[[bin]]
+name = "android-dma-lilyco"
+path = "src/bin/android-dma-lilyco.rs"
+required-features = ["lilyco"]
