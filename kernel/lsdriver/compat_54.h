@@ -51,9 +51,9 @@
 #define pud_leaf(pud) pud_sect(pud)
 #endif
 
-/* FSC level mask for permission faults (ESR_ELx_FSC_PERM | 0b11 at L3). */
+/* FSC level field [1:0] for permission faults: L3 => FSC_PERM | 3 = 0x0f. */
 #ifndef ESR_ELx_FSC_LEVEL
-#define ESR_ELx_FSC_LEVEL 0x3C
+#define ESR_ELx_FSC_LEVEL 0x03
 #endif
 
 /* p4d is always folded on arm64 5.4 (max 4 page-table levels). */

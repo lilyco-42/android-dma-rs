@@ -676,9 +676,16 @@ static int syscall_monitor_do_el0_svc_hook_work(struct pt_regs *hook_regs)
     return 0;
 }
 
-// 当前只监控 64 位 arm64 syscall 入口；32 位 compat 入口后续可追加 do_el0_svc_compat。
+// 当前只监控 64 位 arm64 syscall 入口；32 位 compat 入口后续可追加。
+// 5.10+ uses do_el0_svc(); 5.4 has el0_svc_handler(struct pt_regs *) called from
+// entry.S with x0 = sp (same calling convention as do_el0_svc).
+#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 10, 0)
+#define SYSCALL_MONITOR_HOOK_SYMBOL "el0_svc_handler"
+#else
+#define SYSCALL_MONITOR_HOOK_SYMBOL "do_el0_svc"
+#endif
 static struct hook_entry g_syscall_monitor_hooks[] = {
-    HOOK_ENTRY("do_el0_svc", syscall_monitor_do_el0_svc_hook_work),
+    HOOK_ENTRY(SYSCALL_MONITOR_HOOK_SYMBOL, syscall_monitor_do_el0_svc_hook_work),
 };
 
 // 安装 syscall 监控并添加目标进程 tgid；tgid 表示进程组，能覆盖该进程的所有线程。

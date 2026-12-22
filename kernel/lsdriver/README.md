@@ -16,8 +16,8 @@ user address `0x2025827000` (size `sizeof(struct request_obj)`), and polls:
 - kernel clears `kernel`, dispatches `op`, sets `status`, then `user=true`;
 - userspace clears `user`.
 
-`io_struct.h` defines all 23 request opcodes (`request_op_none=0` through
-`request_op_kernel_exit=23`):
+`io_struct.h` defines 24 request opcode values: `request_op_none=0` plus 23
+operations (`request_op_vmem_read=1` through `request_op_kernel_exit=23`):
 
 | Opcode | Kernel handler |
 |---|---|
@@ -54,6 +54,22 @@ Linux 5.4.295 (Android 13, `RMO-AN00`, `5.4.295-qgki-g572a92298ad8`,
 - `emulate_insn.h` encodes `LDAPR*` via raw `.inst` words in
   `emu_hw_load_ldapr` because Android Clang 11's integrated assembler rejects
   `.arch_extension rcpc`.
+- `compat_54.h` sets `ESR_ELx_FSC_LEVEL=0x03` (bits [1:0] of ESR FSC, giving
+  L3 permission fault `0x0f`), which PTEBP's ESR filter requires.
+- `export_fun.h::generic_kallsyms_lookup_name()` falls back to
+  `kallsyms_on_each_symbol` (resolved via `kallsyms_lookup_name`) when exact
+  lookup fails, matching LTO-suffixed local symbols `name$<hash>`. This is
+  required on RMO 5.4.295 for `breakpoint_handler`, `watchpoint_handler`,
+  `cntvct_read_handler`, `call_step_hook`, and `filldir64`.
+- 5.4 hook target adaptation:
+  - syscall monitor binds `el0_svc_handler` instead of 5.10's `do_el0_svc`
+    (entry.S passes x0 = `pt_regs *` in both cases);
+  - PTEBP binds `do_el0_ia_bp_hardening(addr, esr, regs)` and reads the user
+    `pt_regs *` from x2/esr from x1 instead of 5.10's
+    `el0t_64_sync_handler(regs)`;
+  - KGSL hiding uses optional hook installation so missing
+    `kgsl_process_init_debugfs` (inlined/absent on this 5.4 build) is skipped
+    while `kgsl_process_init_sysfs` and `sysfs_create_group` still install.
 - `compat_54.h` is included by `lsdriver.c`, `export_fun.h`,
   `virtual_memory_*.h`, `arm64_ptedbg.h`, and `arm64_cntvct_monitor.h`.
 - `ret_work_finish_task_switch` (`arm64_hwdbg.h`) and

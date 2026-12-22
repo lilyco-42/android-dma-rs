@@ -1,6 +1,7 @@
 #ifndef VIRTUAL_MEMORY_ENUM_H
-#include "compat_54.h"
 #define VIRTUAL_MEMORY_ENUM_H
+
+#include "compat_54.h"
 
 #include <linux/module.h>
 #include <linux/kernel.h>

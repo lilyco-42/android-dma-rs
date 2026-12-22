@@ -214,7 +214,7 @@ int hide_kgsl_install(pid_t pid)
 
     mutex_lock(&g_hide_kgsl_lock);
 
-    ret = inline_hook_install(g_kgsl_hooks);
+    ret = inline_hook_install_optional(g_kgsl_hooks);
     if (ret)
     {
         ls_log_tag("kgsl_hide", "inline hook install failed: %d\n", ret);

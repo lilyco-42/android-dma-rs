@@ -1228,11 +1228,11 @@ pub async fn kernel_close(
     State(state): State<AppState>,
 ) -> Result<Json<KernelClosedResponse>, ApiError> {
     let mut guard = lock_kernel(&state).await?;
-    let Some(mut session) = guard.take() else {
+    let Some(session) = guard.as_mut() else {
         return Ok(Json(KernelClosedResponse { closed: false }));
     };
-    let res = session.driver.kernel_exit().map_err(kernel_err);
-    res?;
+    session.driver.kernel_exit().map_err(kernel_err)?;
+    *guard = None;
     Ok(Json(KernelClosedResponse { closed: true }))
 }
 

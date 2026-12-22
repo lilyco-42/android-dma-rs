@@ -477,17 +477,17 @@ impl RequestObj {
 
     #[inline]
     pub fn op_value(&self) -> i32 {
-        self.op
+        unsafe { ptr::read_volatile(ptr::addr_of!(self.op)) }
     }
 
     #[inline]
     pub fn set_op_value(&mut self, op: RequestOp) {
-        self.op = op as i32;
+        unsafe { ptr::write_volatile(ptr::addr_of_mut!(self.op), op as i32) }
     }
 
     #[inline]
     pub fn op_enum(&self) -> Option<RequestOp> {
-        RequestOp::from_i32(self.op)
+        RequestOp::from_i32(self.op_value())
     }
 }
 

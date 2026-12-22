@@ -1,9 +1,10 @@
 /*
-#include "compat_54.h"
 监控指定进程对 CNTVCT_EL0 的读取
 */
 #ifndef ARM64_CNTVCT_MONITOR_H
 #define ARM64_CNTVCT_MONITOR_H
+
+#include "compat_54.h"
 
 #include <linux/cpu.h>
 #include <linux/mutex.h>

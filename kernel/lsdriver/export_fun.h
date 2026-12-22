@@ -27,9 +27,48 @@
 */
 
 // 屏蔽 CFI 检查，统一利用 kprobe 获取 kallsyms_lookup_name 地址
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 1, 0)
+struct ls_symbol_lookup_ctx
+{
+    const char *wanted;
+    unsigned long found;
+};
+
+// kallsyms_on_each_symbol callback used only when exact lookup fails (e.g. LTO
+// kernels rename local symbols to name$<hash>). Skip .cfi_jt/.llvm aliases and
+// module symbols.
+__attribute__((no_sanitize("cfi"))) static int ls_symbol_lookup_callback(void *data, const char *sym_name, struct module *mod, unsigned long addr)
+{
+    struct ls_symbol_lookup_ctx *ctx = (struct ls_symbol_lookup_ctx *)data;
+    size_t len;
+
+    if (!ctx || !ctx->wanted || !sym_name || mod) return 0;
+    if (__builtin_strcmp(sym_name, ctx->wanted) == 0)
+    {
+        ctx->found = addr;
+        return 1;
+    }
+
+    len = __builtin_strlen(ctx->wanted);
+    if (__builtin_strncmp(sym_name, ctx->wanted, len) != 0) return 0;
+    if (sym_name[len] == '$' && __builtin_strstr(sym_name, ".cfi_jt") == NULL)
+    {
+        ctx->found = addr;
+        return 1;
+    }
+    if (__builtin_strncmp(sym_name + len, ".llvm.", 6) == 0)
+    {
+        ctx->found = addr;
+        return 1;
+    }
+    return 0;
+}
+#endif
+
 __attribute__((no_sanitize("cfi"))) static unsigned long generic_kallsyms_lookup_name(const char *name)
 {
     unsigned long (*fn_kallsyms_lookup_name)(const char *name) = NULL;
+    unsigned long addr;
     struct kprobe kp = {0};
 
     if (!fn_kallsyms_lookup_name)
@@ -42,7 +81,27 @@ __attribute__((no_sanitize("cfi"))) static unsigned long generic_kallsyms_lookup
 
     if (!fn_kallsyms_lookup_name) return 0;
 
-    return fn_kallsyms_lookup_name(name);
+    addr = fn_kallsyms_lookup_name(name);
+    if (addr) return addr;
+
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 1, 0)
+    {
+        typedef int (*kallsyms_on_each_symbol_t)(int (*fn)(void *, const char *, struct module *, unsigned long), void *);
+        static kallsyms_on_each_symbol_t fn_on_each_symbol;
+        struct ls_symbol_lookup_ctx ctx;
+
+        if (!fn_on_each_symbol)
+            fn_on_each_symbol = (kallsyms_on_each_symbol_t)fn_kallsyms_lookup_name("kallsyms_on_each_symbol");
+        if (fn_on_each_symbol)
+        {
+            ctx.wanted = name;
+            ctx.found = 0;
+            fn_on_each_symbol(ls_symbol_lookup_callback, &ctx);
+            if (ctx.found) return ctx.found;
+        }
+    }
+#endif
+    return 0;
 }
 int (*fn_aarch64_insn_patch_text)(void *addrs[], uint32_t insns[], int cnt);
 

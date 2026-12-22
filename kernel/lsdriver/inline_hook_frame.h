@@ -450,6 +450,28 @@ static void hook_entry_remove(struct hook_entry *e)
     ls_log_tag("hook", "removed %s\n", e->target_sym);
 }
 
+// 批量安装接口：缺失目标符号的条目跳过，其余条目安装失败时回滚。
+// 用于跨内核版本存在可选 hook 目标的场景（如 KGSL debugfs）。
+int inline_hook_install_skip_missing(struct hook_entry *entries, int count)
+{
+    int installed = 0;
+
+    if (count > TRAMP_SLOT_COUNT) return -ENOSPC;
+
+    for (int i = 0; i < count; i++)
+    {
+        int ret = hook_entry_install(&entries[i]);
+        if (ret == -ENOENT) continue;
+        if (ret)
+        {
+            for (int j = i - 1; j >= 0; j--) hook_entry_remove(&entries[j]);
+            return ret;
+        }
+        installed++;
+    }
+    return installed > 0 ? 0 : -ENOENT;
+}
+
 // 批量安装卸载接口
 int inline_hook_install_count(struct hook_entry *entries, int count)
 {
@@ -499,6 +521,7 @@ void inline_hook_remove_all(void)
 // 外部调用宏，宏函数计算数组数量，不要直接在函数内部使用sizeof,参数会退化为指针
 
 #define inline_hook_install(entries) inline_hook_install_count((entries), sizeof(entries) / sizeof((entries)[0]))
+#define inline_hook_install_optional(entries) inline_hook_install_skip_missing((entries), sizeof(entries) / sizeof((entries)[0]))
 #define inline_hook_remove(entries)  inline_hook_remove_count((entries), sizeof(entries) / sizeof((entries)[0]))
 
 #endif // INLINE_HOOK_FRAME_H

@@ -1,5 +1,4 @@
 
-#include "compat_54.h"
 /*
 使用了两种方案进行读写
     1.pte直接映射任意物理地址进行读写，设置页任意属性，任意写入，不区分设备内存和系统内存
@@ -15,6 +14,7 @@
 
 #ifndef VIRTUAL_MEMORY_RW_H
 #define VIRTUAL_MEMORY_RW_H
+#include "compat_54.h"
 #include <linux/vmalloc.h>
 #include <linux/mm.h>
 #include <linux/slab.h>

@@ -460,9 +460,10 @@ pub struct KernelWriteRequest {
 pub struct KernelTouchRequest {
     #[schemars(range(min = 1))]
     pub pid: u32,
-    /// Touch action: init, down, move, up.
+    /// Touch action: init, down, move, up. Run `init` first; for down/move/up in
+    /// a fresh process pass touch_slots so connect initializes the slots.
     pub action: String,
-    /// Slots for `touch_init` (1..=9); defaults to 1 for init.
+    /// Slots for `touch_init` (1..=9); defaults to 1 for init and 0 (no init) otherwise.
     pub touch_slots: Option<i32>,
     pub slot: Option<i32>,
     pub x: Option<i32>,
@@ -477,7 +478,8 @@ pub struct KernelSensorRequest {
     pub pid: u32,
     /// gyro or gnss.
     pub sensor: String,
-    /// When true only runs gyro_init/gnss_init.
+    /// When true only runs gyro_init/gnss_init; run it once before reporting
+    /// so the kernel installs the sensor hook.
     pub init_only: Option<bool>,
     pub x: Option<i32>,
     pub y: Option<i32>,

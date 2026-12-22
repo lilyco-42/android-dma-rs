@@ -210,6 +210,13 @@ impl MockBackend {
 
     fn mock_touch_init(&mut self, req: &mut RequestObj) -> i32 {
         let requested = req.vinput_info.request_virtual_slots;
+        // Kernel v_touch_init returns cached ABS maxima once initialized, before
+        // validating the new slot request.
+        if self.touch_initialized {
+            req.vinput_info.position_x = self.touch_abs.0;
+            req.vinput_info.position_y = self.touch_abs.1;
+            return 0;
+        }
         if requested <= 0 {
             req.vinput_info.position_x = 0;
             req.vinput_info.position_y = 0;

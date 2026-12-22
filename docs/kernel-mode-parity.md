@@ -94,3 +94,65 @@ C LP64 结果：
 - 设备当前 ADB 处于 offline，且构建缺少设备原始 `Module.symvers`/签名链；
   未在自动流程中加载模块，以免 `panic_on_oops=1` 时造成设备重启。设备恢复在线后
   需在可恢复环境下验证 `insmod`/`load_ko` 与各 opcode。
+
+## 5. 1:1 对齐审计（逐项）
+
+### 5.1 共享内存 ABI 与 opcode：1:1
+- `RequestObj` 及全部子结构体 `#[repr(C)]` 大小/偏移已按 C LP64 实测值逐个断言。
+- `RequestOp` 24 个值（0..=23）与 `enum request_op` 完全一致；`OP_NONE` 与
+  `KERNEL_EXIT` 均包含。
+- 握手、固定地址 `0x2025827000`、`comm="LS"`、`req->user` 初始等待、每次请求
+  `op/args -> kernel=true -> wait user -> user=false`、`status/tgid` 读取均一致；
+  op/status/kernel/user 使用 volatile 访问，提交/完成加 `SeqCst` fence。
+
+### 5.2 driver.h wrapper：语义 1:1，Rust 接口形态有差异
+逐方法核对结果：
+
+| driver.h | Rust (`crates/dma-kernel`) | 差异说明 |
+|---|---|---|
+| 构造/InitCommunication/InitTouch/InitGyro/InitGnss | `KernelDriver::open/with_backend` | 相同顺序与条件；mmap 失败/超时返回 `Result` 而不是继续空指针 |
+| NullIo / ExitKernel | `null_io` / `kernel_exit` | 一致 |
+| GetGlobalPid/SetGlobalPid | `target_pid` / `set_target_pid` | 一致（另提供 signed `set_target_tgid`） |
+| Read/Write (分块 0x1000) | `vmem_read`/`vmem_write` | 分块、清零、短读预拷贝、回拷、成功字节累计、最后 status/EOF 规则一致；Rust 用 `Result<usize, KernelError>` 表达负 errno |
+| Read\<T\> / Write\<T\> | `read_bytes`/`read_bytes_with_count` + 调用方解析 | 模板便利方法未逐一提供，底层语义一致 |
+| ReadString | `read_string` | 0 地址/0 长度/截断/NUL 行为一致；内核/传输错误在 Rust 返回 `Err` 而不是静默 `""` |
+| GetMemoryInfoRef | `memory_info` + `KernelMemoryInfo` | 成功时字段解析/截断计数一致；失败 Rust 返回 `Err` 而不是把共享字段清零后返回引用 |
+| GetModuleAddress | `module_address` | `'/'` 边界后缀匹配、段索引（含 -1）一致 |
+| GetScanRegions | `KernelMemoryInfo::scan_regions` | 只收 end>start、排序后合并相接/重叠区间，一致 |
+| DumpMemory | 无同名 helper（`dma-proc` 的 dump 命令/Kernel read 可组合） | 属于 userspace 文件输出 helper，不是内核 opcode |
+| TouchDown/Move/Up | `touch_down/move/up` | 校验顺序、横竖屏轴交换、double 截断、TouchUp dummy 1,1 一致；Rust 返回 `sent/mapped` 结构方便观测，驱动本身仍是 void 丢弃 |
+| Gyro/GNSS init/report | `init_gyro/report_gyro/init_gnss/report_gnss` | 字段与数值一致；Rust 返回并上报 kernel status |
+| Set/Remove Hwbp/Ptebp/Stepbp | `set_*/remove_*` | 仅写 hit_addr/bt/bl/bs、保留 on_hit/records、不清理未用槽位，全部一致；Rust 额外提供 `breakpoint_snapshot` 解析 records（C++ 返回裸引用） |
+| GetHwbpInfoRef | `breakpoint_snapshot` | 解析 num_brps/num_wrps/tgid/points/records/mask/q 寄存器 |
+| Start/StopSyscallMonitor | `start/stop_syscall_monitor` | tgid<=0 返回 -1 且不发送一致；返回 `MonitorResult` 可区分是否发送 |
+| Start/StopCntvctMonitor | `start/stop_cntvct_monitor` | tgid<=0 返回 -EINVAL 且不发送一致 |
+| GetEnvParams/Ref | `get_env_params/env_params_snapshot` | tgid<=0 返回 status -1 不发送、memset env_info、最多复制 15 字节线程名一致；Rust 返回结构化 status+params |
+| GetPid | `dma-proc::find_pid_by_package` / CLI `target-find` | userspace /proc 扫描 helper，不是内核 opcode |
+
+### 5.3 内核侧 5.4 运行期审计发现并修复
+- 原 5.4 shim 将 `ESR_ELx_FSC_LEVEL` 误写为 `0x3C`（应为 `0x03`），会导致
+  PTEBP 的 ESR 判断永远不命中；已改为 `0x03`，使 L3 permission fault FSC=`0x0f`。
+- RMO 5.4 LTO 内核本地符号带 `$<hash>` 后缀（`breakpoint_handler`、
+  `watchpoint_handler`、`cntvct_read_handler`、`call_step_hook`、`filldir64`）；
+  原精确 `kallsyms_lookup_name` 找不到。已加 `kallsyms_on_each_symbol` 回退解析。
+- 5.4 没有 `do_el0_svc` 与 `el0t_64_sync_handler`：
+  syscall monitor 改用 `el0_svc_handler`，PTEBP 改用
+  `do_el0_ia_bp_hardening` 并在 hook 包装中从 x1/x2 取 esr/用户 pt_regs。
+- 5.4 设备无 `kgsl_process_init_debugfs` 符号：KGSL hook 改为可跳过缺失目标，
+  保留 `kgsl_process_init_sysfs`、`sysfs_create_group` 两个可用 hook。
+- 内联汇编 `bl` 引用的三个 finish helper 改为非 static，避免 LTO 丢弃。
+- 83 个模块未定义符号全部可对应 RMO 设备符号表；已重新编译
+  `lsdriver.ko`（vermagic 与设备一致）。
+
+### 5.4 仍不能声称“设备实测通过”的部分
+- 设备 ADB 目前 offline；未实机加载 `lsdriver.ko`。
+- 缺少设备原始 `Module.symvers`（CRC 版本表）与签名链；设备开启
+  `CONFIG_MODULE_SIG_FORCE=y`、CONFIG_CFI_CLANG、LTO，实机加载需
+  匹配签名/KernelSU late-load 条件。
+- 5.4 改写后的 hook 目标（`el0_svc_handler`、`do_el0_ia_bp_hardening`）前 4 条
+  指令是否可被 inline hook 重定位（无 PC-relative 指令）需在设备上实测；
+  若遇到 `-EOPNOTSUPP` 需按设备实际 disassembly 调整 hook 包装。
+- 服务器 `POST /api/script/run` 中的 `kernel_*` 脚本动作会尝试在服务器进程内
+  新建独立共享映射，与 `AppState.kernel` 常驻会话/固定地址冲突；内核相关脚本
+  应在独立 CLI 进程 `android-dma-rs script-run` 中执行，或改走 `/api/kernel/*`。
+  REST/CLI/adapter 各自的内核功能本身完整，但此交叉入口有限制。

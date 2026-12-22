@@ -1,6 +1,7 @@
 #ifndef ARM64_PTEDBG_H
-#include "compat_54.h"
 #define ARM64_PTEDBG_H
+
+#include "compat_54.h"
 
 #include <linux/errno.h>
 #include <linux/kernel.h>
@@ -165,10 +166,9 @@ L3 条目：4KiB   页          PTE
 
 */
 // 处理受管 UXN 页的用户态取指异常，并在一次异常中批量模拟当前页指令。
-static int ptebp_handle_exec_fault(struct pt_regs *hook_regs)
+static int ptebp_handle_exec_fault_common(struct pt_regs *regs, uint64_t esr)
 {
     // 最先读取并过滤异常类型，非 EL0 三级指令权限异常不访问任何 PTEBP 状态。
-    uint64_t esr = read_sysreg(esr_el1);
     if (ESR_ELx_EC(esr) != ESR_ELx_EC_IABT_LOW || (esr & ESR_ELx_FSC) != (ESR_ELx_FSC_PERM | ESR_ELx_FSC_LEVEL)) return 0;
 
     // info 是本次异常处理使用的配置快照；两个布尔值分别描述页面归属和停止阶段。
@@ -176,12 +176,6 @@ static int ptebp_handle_exec_fault(struct pt_regs *hook_regs)
     unsigned long flags;
     bool managed_page = false;
     bool stopping = false;
-
-    // 寄存器现场为空，交回原函数处理。
-    if (!hook_regs) return 0;
-
-    // el0t_64_sync_handler(regs) 的唯一参数位于 x0。
-    struct pt_regs *regs = (struct pt_regs *)hook_regs->regs[0];
 
     // IABT_LOW 已经确认异常来自 EL0；这里只需验证真实寄存器现场和用户地址空间。
     if (!regs || !current->mm) return 0;
@@ -272,8 +266,29 @@ handled:
     return 1;
 }
 
+#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 10, 0)
+// Linux 5.4 entry.S el0_ia calls do_el0_ia_bp_hardening(addr=x0, esr=x1, regs=x2).
+// Returning 1 from the work function skips the original C handler and returns to ret_to_user.
+static int ptebp_handle_exec_fault(struct pt_regs *hook_regs)
+{
+    if (!hook_regs) return 0;
+    struct pt_regs *regs = (struct pt_regs *)(uintptr_t)hook_regs->regs[2];
+    return ptebp_handle_exec_fault_common(regs, hook_regs->regs[1]);
+}
+#define PTEBP_HOOK_SYMBOL "do_el0_ia_bp_hardening"
+#else
+static int ptebp_handle_exec_fault(struct pt_regs *hook_regs)
+{
+    if (!hook_regs) return 0;
+    uint64_t esr = read_sysreg(esr_el1);
+    struct pt_regs *regs = (struct pt_regs *)(uintptr_t)hook_regs->regs[0];
+    return ptebp_handle_exec_fault_common(regs, esr);
+}
+#define PTEBP_HOOK_SYMBOL "el0t_64_sync_handler"
+#endif
+
 static struct hook_entry g_ptebp_fault_hooks[] = {
-    HOOK_ENTRY("el0t_64_sync_handler", ptebp_handle_exec_fault),
+    HOOK_ENTRY(PTEBP_HOOK_SYMBOL, ptebp_handle_exec_fault),
 };
 
 // 停止 PTE 执行断点，移除异常钩子并清理全部监控状态。
