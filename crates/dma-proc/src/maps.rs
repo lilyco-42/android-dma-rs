@@ -94,6 +94,8 @@ pub struct ModuleSummary {
     pub segment_count: usize,
     pub has_exec: bool,
     pub has_write: bool,
+    /// Trailing contiguous anonymous writable BSS size (including `-w-p` BSS pages).
+    pub bss_size: u64,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -322,9 +324,40 @@ pub fn summarize_modules(regions: &[MemoryRegion]) -> Vec<ModuleSummary> {
                 segment_count: 1,
                 has_exec: r.perms.exec,
                 has_write: r.perms.write,
+                bss_size: 0,
             });
     }
-    grouped.into_values().collect()
+    let mut modules: Vec<ModuleSummary> = grouped.into_values().collect();
+    // Attach immediately contiguous anonymous writable BSS segments (including `-w-p` BSS).
+    for m in &mut modules {
+        let mut cursor = m.end;
+        for r in regions {
+            if r.start == cursor
+                && matches!(r.kind, RegionKind::Anonymous)
+                && r.perms.write
+                && !r.perms.exec
+            {
+                m.bss_size = m.bss_size.saturating_add(r.len());
+                cursor = r.end;
+            }
+        }
+    }
+    modules
+}
+
+/// Identify anonymous `rwx` mappings (JIT / dynamically unpacked code) as pseudo-modules.
+pub fn find_rwx_pseudo_modules(regions: &[MemoryRegion]) -> Vec<MemoryRegion> {
+    regions
+        .iter()
+        .filter(|r| {
+            matches!(r.kind, RegionKind::Anonymous | RegionKind::Ashmem)
+                && r.perms.read
+                && r.perms.write
+                && r.perms.exec
+                && !r.is_empty()
+        })
+        .cloned()
+        .collect()
 }
 
 #[cfg(test)]

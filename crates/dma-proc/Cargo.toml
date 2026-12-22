@@ -1,6 +1,6 @@
 [package]
 name = "dma-proc"
-description = "Android/Linux /proc/<pid>/maps parser (procfs-core), process_vm_readv/writev I/O (nix), and ELF load bias/offset resolver (object)"
+description = "Android/Linux /proc/<pid>/maps parser (procfs-core), process_vm_readv/writev I/O (nix), ELF load bias/offset resolver (object), fault-tolerant dumper (sha2), and AArch64 disassembler (yaxpeax-arm)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -13,4 +13,7 @@ nix.workspace = true
 object.workspace = true
 procfs-core.workspace = true
 serde.workspace = true
+sha2.workspace = true
 thiserror.workspace = true
+yaxpeax-arch.workspace = true
+yaxpeax-arm.workspace = true

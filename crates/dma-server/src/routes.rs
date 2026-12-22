@@ -1,12 +1,13 @@
 //! Axum REST route handlers with OpenAPI 3.1 annotations.
 
 use crate::dto::{
-    ApiErrorBody, ElfRequest, ElfResponse, ExactScanRequest, FuzzyCandidateItem, FuzzyInitRequest,
-    FuzzyRefineRequest, FuzzySessionResponse, HealthResponse, MapsRequest, MapsResponse,
-    MemReadRequest, MemReadResponse, ModuleItem, PointerChainItem, PointerScanRequest,
-    PointerScanResponse, RegionItem, ScanHitItem, ScanResponse, ScriptCheckRequest,
-    ScriptCheckResponse, ScriptRunRequest, TimeHookPlanRequest, TimeHookPlanResponse,
-    XorScanRequest,
+    ApiErrorBody, DisasmItem, DisasmRequest, DisasmResponse, DumpModuleRequest, DumpModuleResponse,
+    ElfRequest, ElfResponse, ExactScanRequest, FuzzyCandidateItem, FuzzyInitRequest,
+    FuzzyRefineRequest, FuzzySessionResponse, HealthResponse, HwdbgCapsRequest, HwdbgCapsResponse,
+    MapsRequest, MapsResponse, MemReadRequest, MemReadResponse, ModuleItem, PointerChainItem,
+    PointerScanRequest, PointerScanResponse, ReadStringRequest, ReadStringResponse, RegionItem,
+    ScanHitItem, ScanResponse, ScriptCheckRequest, ScriptCheckResponse, ScriptRunRequest,
+    TimeHookPlanRequest, TimeHookPlanResponse, XorScanRequest,
 };
 use crate::AppState;
 use android_dma_rs::{list_heaps, DEFAULT_HEAP_ROOT};
@@ -14,11 +15,11 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use dma_inject::{encode_aarch64_abs_jump, TimeScaleController};
+use dma_inject::{encode_aarch64_abs_jump, query_hw_debug_caps, TimeScaleController};
 use dma_proc::elf::{resolve_symbol_in_file, ElfLayout};
 use dma_proc::{
-    read_process_maps, summarize_modules, IoMode, LinuxProcessMemory, PointerWidth, ProcessMemory,
-    RegionFilter,
+    disassemble_aarch64, dump_module_to_file, read_process_maps, summarize_modules, IoMode,
+    LinuxProcessMemory, PointerWidth, ProcessMemory, RegionFilter,
 };
 use dma_scan::{
     scan_exact, scan_pointer_chains, scan_xor_known_u32, ExactQuery, FuzzyCondition, FuzzySession,
@@ -598,5 +599,138 @@ pub async fn scan_pointer_handler(
         pid: req.pid,
         count: items.len(),
         chains: items,
+    }))
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/disasm",
+    request_body = DisasmRequest,
+    responses((status = 200, body = DisasmResponse), (status = 400, body = ApiErrorBody))
+)]
+pub async fn disasm_handler(
+    Json(req): Json<DisasmRequest>,
+) -> Result<Json<DisasmResponse>, ApiError> {
+    let base_va = parse_hex_u64(&req.addr_hex)?;
+    let count = req.count.unwrap_or(16).clamp(1, 256);
+    let raw_bytes = if let Some(ref hex_in) = req.hex_bytes {
+        let cleaned: String = hex_in
+            .chars()
+            .filter(|c| !c.is_ascii_whitespace())
+            .collect();
+        hex::decode(&cleaned).map_err(|e| ApiError::bad_request("INVALID_HEX", e.to_string()))?
+    } else if let Some(pid) = req.pid {
+        SecurityPolicy::default()
+            .check_pid(pid)
+            .map_err(|e| ApiError::forbidden("PROTECTED_PID", e.to_string()))?;
+        let mem = LinuxProcessMemory::open_auto(pid);
+        mem.read_fault_tolerant(base_va, count * 4).data
+    } else {
+        return Err(ApiError::bad_request(
+            "MISSING_SOURCE",
+            "provide either `pid` or `hex_bytes`",
+        ));
+    };
+
+    let insns: Vec<DisasmItem> = disassemble_aarch64(base_va, &raw_bytes, count)
+        .into_iter()
+        .map(|i| DisasmItem {
+            addr_hex: i.addr_hex,
+            bytes_hex: i.bytes_hex,
+            text: i.text,
+        })
+        .collect();
+    Ok(Json(DisasmResponse {
+        count: insns.len(),
+        instructions: insns,
+    }))
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/mem/read-string",
+    request_body = ReadStringRequest,
+    responses((status = 200, body = ReadStringResponse), (status = 400, body = ApiErrorBody))
+)]
+pub async fn read_string_handler(
+    Json(req): Json<ReadStringRequest>,
+) -> Result<Json<ReadStringResponse>, ApiError> {
+    SecurityPolicy::default()
+        .check_pid(req.pid)
+        .map_err(|e| ApiError::forbidden("PROTECTED_PID", e.to_string()))?;
+    let addr = parse_hex_u64(&req.addr_hex)?;
+    let max_len = req.max_len.unwrap_or(256).clamp(1, 4096);
+    let encoding = req.encoding.unwrap_or_else(|| "utf8".into());
+    let mem = LinuxProcessMemory::open_auto(req.pid);
+    let value = match encoding.to_ascii_lowercase().as_str() {
+        "utf8" | "ascii" | "cstring" => mem
+            .read_cstring(addr, max_len)
+            .map_err(|e| ApiError::bad_request("READ_STRING", e.to_string()))?,
+        "utf16" | "utf16le" => mem
+            .read_utf16le(addr, max_len)
+            .map_err(|e| ApiError::bad_request("READ_STRING", e.to_string()))?,
+        other => {
+            return Err(ApiError::bad_request(
+                "INVALID_ENCODING",
+                format!("unsupported encoding `{other}` (expected utf8|utf16le)"),
+            ));
+        }
+    };
+    Ok(Json(ReadStringResponse {
+        pid: req.pid,
+        addr_hex: format!("{addr:#x}"),
+        encoding,
+        value,
+    }))
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/mem/dump-module",
+    request_body = DumpModuleRequest,
+    responses((status = 200, body = DumpModuleResponse), (status = 400, body = ApiErrorBody))
+)]
+pub async fn dump_module_handler(
+    Json(req): Json<DumpModuleRequest>,
+) -> Result<Json<DumpModuleResponse>, ApiError> {
+    SecurityPolicy::default()
+        .check_pid(req.pid)
+        .map_err(|e| ApiError::forbidden("PROTECTED_PID", e.to_string()))?;
+    let regions = read_process_maps(req.pid)
+        .map_err(|e| ApiError::bad_request("MAPS_READ", e.to_string()))?;
+    let mem = LinuxProcessMemory::open_auto(req.pid);
+    let rep = dump_module_to_file(&mem, &regions, &req.module, &req.out_path)
+        .map_err(|e| ApiError::bad_request("DUMP_FAILED", e.to_string()))?;
+    Ok(Json(DumpModuleResponse {
+        pid: rep.pid,
+        start_hex: rep.start_hex,
+        requested_bytes: rep.requested_bytes,
+        ok_bytes: rep.ok_bytes,
+        failed_pages: rep.failed_pages,
+        sha256: rep.sha256,
+        output_path: rep.output_path.display().to_string(),
+    }))
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/hwdbg/caps",
+    request_body = HwdbgCapsRequest,
+    responses((status = 200, body = HwdbgCapsResponse), (status = 400, body = ApiErrorBody))
+)]
+pub async fn hwdbg_caps_handler(
+    Json(req): Json<HwdbgCapsRequest>,
+) -> Result<Json<HwdbgCapsResponse>, ApiError> {
+    SecurityPolicy::default()
+        .check_pid(req.pid)
+        .map_err(|e| ApiError::forbidden("PROTECTED_PID", e.to_string()))?;
+    let caps = query_hw_debug_caps(req.pid)
+        .map_err(|e| ApiError::bad_request("HWDBG_CAPS", e.to_string()))?;
+    Ok(Json(HwdbgCapsResponse {
+        supported: caps.supported,
+        arch: caps.arch,
+        breakpoint_slots: caps.breakpoint_slots,
+        watchpoint_slots: caps.watchpoint_slots,
+        debug_arch_version: caps.debug_arch_version,
     }))
 }

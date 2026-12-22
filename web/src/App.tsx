@@ -22,6 +22,7 @@ import {
 } from "lucide-react";
 import { FALLBACK_I18N } from "./i18n";
 import type {
+  DisasmResponse,
   ElfResponse,
   FuzzySessionResponse,
   HealthResponse,
@@ -77,6 +78,9 @@ export function App() {
   const [elfBase, setElfBase] = useState("0x7000000000");
   const [elfSymbol, setElfSymbol] = useState("clock_gettime");
   const [elfResult, setElfResult] = useState<ElfResponse | null>(null);
+  const [disasmAddr, setDisasmAddr] = useState("0x70000000");
+  const [disasmHex, setDisasmHex] = useState("1f2003d5 00021fd6 c0035fd6");
+  const [disasmResult, setDisasmResult] = useState<DisasmResponse | null>(null);
 
   // Scan state (Exact / XOR / Fuzzy / Pointer)
   const [scanMode, setScanMode] = useState<"i32" | "u32" | "f32" | "aob" | "xor">("i32");
@@ -218,6 +222,24 @@ export function App() {
       setLoading(false);
     }
   }, [elfPath, elfBase, elfSymbol]);
+
+  const runDisasm = useCallback(async () => {
+    setLoading(true);
+    try {
+      const payload = disasmHex.trim()
+        ? { addr_hex: disasmAddr.trim(), hex_bytes: disasmHex.trim(), count: 16 }
+        : { pid: Number(pidInput || health?.pid || 0), addr_hex: disasmAddr.trim(), count: 16 };
+      const res = await apiJson<DisasmResponse>("/api/disasm", {
+        method: "POST",
+        body: JSON.stringify(payload),
+      });
+      setDisasmResult(res);
+    } catch (err) {
+      toast.error((err as Error).message);
+    } finally {
+      setLoading(false);
+    }
+  }, [disasmAddr, disasmHex, pidInput, health]);
 
   const runFuzzyInit = useCallback(async () => {
     const pid = Number(pidInput || health?.pid || 0);
@@ -727,6 +749,47 @@ export function App() {
                     className="p-3 rounded-lg bg-muted text-xs overflow-x-auto"
                   >
                     {JSON.stringify(elfResult, null, 2)}
+                  </pre>
+                )}
+              </div>
+
+              {/* AArch64 Disassembler */}
+              <div className="rounded-xl border border-border bg-card p-4 space-y-3">
+                <div className="text-sm font-semibold">{t("disasm_title")}</div>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  <input
+                    type="text"
+                    value={disasmAddr}
+                    onChange={(e) => setDisasmAddr(e.target.value)}
+                    placeholder="0x70000000"
+                    className="min-h-11 px-3 rounded-lg border border-input bg-background text-base font-mono"
+                  />
+                  <input
+                    data-testid="disasm-hex-input"
+                    type="text"
+                    value={disasmHex}
+                    onChange={(e) => setDisasmHex(e.target.value)}
+                    placeholder="hex bytes (leave blank to read PID)"
+                    className="sm:col-span-2 min-h-11 px-3 rounded-lg border border-input bg-background text-base font-mono"
+                  />
+                </div>
+                <button
+                  type="button"
+                  data-testid="btn-disasm"
+                  onClick={() => void runDisasm()}
+                  disabled={loading}
+                  className="min-h-11 px-4 rounded-lg bg-secondary text-secondary-foreground border border-border text-sm font-medium hover:bg-accent"
+                >
+                  {t("btn_disasm")}
+                </button>
+                {disasmResult && (
+                  <pre
+                    data-testid="disasm-result"
+                    className="p-3 rounded-lg bg-muted text-xs overflow-x-auto font-mono"
+                  >
+                    {disasmResult.instructions
+                      .map((i) => `${i.addr_hex}:  ${i.bytes_hex}  ${i.text}`)
+                      .join("\n")}
                   </pre>
                 )}
               </div>

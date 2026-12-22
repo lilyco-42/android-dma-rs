@@ -3,6 +3,8 @@
 //! - Cross-process memory I/O via `process_vm_readv/writev` with `/proc/<pid>/mem` fallback
 //! - ELF `PT_LOAD` load-bias, RVA/file-offset conversion, Build-ID, and symbol resolution
 
+pub mod disasm;
+pub mod dump;
 pub mod elf;
 pub mod io;
 pub mod maps;
@@ -45,9 +47,13 @@ pub enum ProcError {
     InvalidArgument(String),
 }
 
+pub use disasm::{disassemble_aarch64, DisasmInsn};
+pub use dump::{dump_module_to_file, dump_range_to_file, DumpReport};
 pub use elf::{ElfLayout, LoadSegment, SymbolAddress};
-pub use io::{BufferMemory, IoMode, LinuxProcessMemory, PointerWidth, ProcessMemory};
+pub use io::{
+    BufferMemory, FaultTolerantRead, IoMode, LinuxProcessMemory, PointerWidth, ProcessMemory,
+};
 pub use maps::{
-    parse_maps, read_process_maps, summarize_modules, MemoryRegion, ModuleSummary, Permissions,
-    RegionFilter, RegionKind,
+    find_rwx_pseudo_modules, parse_maps, read_process_maps, summarize_modules, MemoryRegion,
+    ModuleSummary, Permissions, RegionFilter, RegionKind,
 };

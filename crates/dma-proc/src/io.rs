@@ -11,6 +11,14 @@ use std::io::{IoSlice, IoSliceMut};
 use std::os::unix::fs::FileExt;
 
 const MAX_IO_CHUNK: usize = 4 * 1024 * 1024;
+const PAGE_SIZE: usize = 4096;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FaultTolerantRead {
+    pub data: Vec<u8>,
+    pub ok_bytes: usize,
+    pub failed_pages: usize,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -47,6 +55,71 @@ pub trait ProcessMemory: Send + Sync {
         let mut buf = vec![0u8; len];
         self.read_exact_at(addr, &mut buf)?;
         Ok(buf)
+    }
+
+    /// Page-by-page fault-tolerant read: unreadable/guard pages are zero-filled instead of aborting.
+    fn read_fault_tolerant(&self, addr: u64, len: usize) -> FaultTolerantRead {
+        let mut data = vec![0u8; len];
+        let mut ok_bytes = 0usize;
+        let mut failed_pages = 0usize;
+        let mut offset = 0usize;
+
+        while offset < len {
+            let cur = addr.wrapping_add(offset as u64);
+            let page_rem = PAGE_SIZE - (cur as usize % PAGE_SIZE);
+            let step = (len - offset).min(page_rem);
+            if self
+                .read_exact_at(cur, &mut data[offset..offset + step])
+                .is_ok()
+            {
+                ok_bytes += step;
+            } else {
+                failed_pages += 1;
+            }
+            offset += step;
+        }
+        FaultTolerantRead {
+            data,
+            ok_bytes,
+            failed_pages,
+        }
+    }
+
+    /// Read a NUL-terminated UTF-8/ASCII C-string up to `max_len` bytes.
+    fn read_cstring(&self, addr: u64, max_len: usize) -> Result<String, ProcError> {
+        if max_len == 0 {
+            return Ok(String::new());
+        }
+        let res = self.read_fault_tolerant(addr, max_len);
+        if res.ok_bytes == 0 {
+            return Err(ProcError::UnmappedAddress { addr });
+        }
+        let end = res
+            .data
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(res.data.len());
+        Ok(String::from_utf8_lossy(&res.data[..end]).into_owned())
+    }
+
+    /// Read a NUL-terminated UTF-16LE string (e.g. Unity/IL2CPP `System.String`) up to `max_units` code units.
+    fn read_utf16le(&self, addr: u64, max_units: usize) -> Result<String, ProcError> {
+        if max_units == 0 {
+            return Ok(String::new());
+        }
+        let res = self.read_fault_tolerant(addr, max_units.saturating_mul(2));
+        if res.ok_bytes < 2 {
+            return Err(ProcError::UnmappedAddress { addr });
+        }
+        let mut units = Vec::with_capacity(max_units);
+        for chunk in res.data.chunks_exact(2) {
+            let u = u16::from_le_bytes([chunk[0], chunk[1]]);
+            if u == 0 {
+                break;
+            }
+            units.push(u);
+        }
+        Ok(String::from_utf16_lossy(&units))
     }
 
     fn read_u32_le(&self, addr: u64) -> Result<u32, ProcError> {
