@@ -63,6 +63,8 @@ android-dma-rs scan-i32 <PID> 100 32                        # T1: 精确 i32 扫
 android-dma-rs scan-aob <PID> "48 8B ?? 10" 32              # T1: 通配符 AOB 扫描
 android-dma-rs ptr-scan <PID> 0x7000001000 3 0x1000         # T1: 多级指针链反向扫描
 android-dma-rs offsets <PID> libil2cpp.so --len 8           # T0: 按模块基址解析 Sy 离线 RVA 偏移表并只读探测（省略模块自动匹配）
+android-dma-rs sy-config /storage/emulated/0/Sy美化/Sy其他配置.py  # T0: 解析 Sy 键值配置为 JSON
+android-dma-rs skvm <FILE> [--extract-dir DIR]              # T0: 检查 SkVM 节、thunk、虚拟机索引并提取字节码
 android-dma-rs script-check examples/workflow.toml          # T0: 静态校验与定级
 android-dma-rs script-run examples/workflow.toml --allow-tier T1
 ```

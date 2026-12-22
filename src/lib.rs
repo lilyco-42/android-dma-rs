@@ -4,6 +4,8 @@
 
 mod buffer;
 pub mod offsets;
+pub mod skvm;
+pub mod sy;
 pub use buffer::{Access, OwnedBuffer};
 use serde::Serialize;
 use std::{

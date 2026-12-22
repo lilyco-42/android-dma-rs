@@ -1,4 +1,6 @@
 use android_dma_rs::offsets::{probe_offsets, DEFAULT_OFFSET_TABLE, MAX_READ_BYTES};
+use android_dma_rs::skvm::inspect_skvm;
+use android_dma_rs::sy::{load_sy_config, DEFAULT_SY_CONFIG};
 use android_dma_rs::{list_heaps, probe_owned_buffer, DEFAULT_HEAP_ROOT};
 use clap::{Parser, Subcommand};
 use dma_inject::query_hw_debug_caps;
@@ -146,6 +148,20 @@ enum Commands {
         /// Bytes to read at each resolved address (1..=4096).
         #[arg(long, default_value_t = 8, value_parser = clap::value_parser!(u64).range(1..=MAX_READ_BYTES as u64))]
         len: u64,
+    },
+    /// Parse `Sy其他配置.py` key/value entries into JSON (T0).
+    SyConfig {
+        /// Path to the Sy configuration file.
+        #[arg(default_value = DEFAULT_SY_CONFIG)]
+        file: String,
+    },
+    /// Inspect a SkVM-protected ELF and extract its VM sections/bytecode blob (T0).
+    Skvm {
+        /// Path to the protected ELF file.
+        file: String,
+        /// Optional directory to write extracted `.skvmp*` sections and bytecode blob.
+        #[arg(long)]
+        extract_dir: Option<String>,
     },
 }
 
@@ -339,6 +355,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             &table,
             len as usize,
         )?),
+        Commands::SyConfig { file } => {
+            let entries = load_sy_config(&file)?;
+            print_json(&serde_json::json!({
+                "file": file,
+                "count": entries.len(),
+                "entries": entries,
+            }))
+        }
+        Commands::Skvm { file, extract_dir } => {
+            print_json(&inspect_skvm(&file, extract_dir.as_deref())?)
+        }
     }
 }
 
