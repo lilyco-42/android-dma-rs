@@ -1,0 +1,60 @@
+name: Release
+on:
+  push:
+    tags:
+      - "v*"
+permissions:
+  contents: write
+jobs:
+  build-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --release --workspace --all-features --locked
+      - name: Package Linux x86_64 release tarball
+        run: |
+          mkdir -p dist
+          tar -czf dist/android-dma-rs-x86_64-unknown-linux-gnu.tar.gz \
+            -C target/release android-dma-rs android-dma-server android-dma-lilyco libdma_time_shim.so
+          sha256sum dist/android-dma-rs-x86_64-unknown-linux-gnu.tar.gz > dist/SHA256SUMS-linux.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-x86_64
+          path: dist/*
+
+  build-android:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - name: Build Android ARM64 binaries
+        env:
+          CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER: ${{ env.ANDROID_NDK_LATEST_HOME }}/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android26-clang
+        run: cargo build --release --workspace --all-features --locked --target aarch64-linux-android
+      - name: Package Android ARM64 release tarball
+        run: |
+          mkdir -p dist
+          tar -czf dist/android-dma-rs-aarch64-linux-android.tar.gz \
+            -C target/aarch64-linux-android/release android-dma-rs android-dma-server android-dma-lilyco libdma_time_shim.so
+          sha256sum dist/android-dma-rs-aarch64-linux-android.tar.gz > dist/SHA256SUMS-android.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-arm64
+          path: dist/*
+
+  publish:
+    needs: [build-linux, build-android]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: artifacts/*
+          generate_release_notes: true

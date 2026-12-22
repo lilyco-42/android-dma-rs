@@ -29,6 +29,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let state = AppState {
         i18n_path: Some(args.i18n_path),
+        ..AppState::default()
     };
     let app = build_router(state, Some(args.static_dir));
     let listener = tokio::net::TcpListener::bind(args.bind).await?;

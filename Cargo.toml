@@ -95,3 +95,8 @@ lilyco = ["dep:lilyco", "dep:schemars"]
 name = "android-dma-lilyco"
 path = "src/bin/android-dma-lilyco.rs"
 required-features = ["lilyco"]
+
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/{ name }-{ target }.tar.gz"
+bin-dir = "{ bin }{ binary-ext }"
+pkg-fmt = "tgz"
