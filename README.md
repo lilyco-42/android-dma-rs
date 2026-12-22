@@ -1,117 +1,92 @@
 # android-dma-rs
 
-Safe Android/Linux **DMA-BUF heap discovery and owned-buffer diagnostics** in Rust.
+Android/Linux **DMA-BUF heap diagnostics**, **process memory analysis & scanning**, **headless OpenAPI 3.1 + Scalar server**, **standalone Android ARM64 WebView App**, and **AI Agent (MCP / Skill)** toolkit in Rust.
 
-This project adopts the mature [`dma-heap`](https://crates.io/crates/dma-heap) and [`dma-buf`](https://crates.io/crates/dma-buf) abstractions, then adds Android vendor-heap discovery, JSON output, conservative protected-heap policy, bounded allocation, and an owned-buffer CPU write/read verification path.
+## 快速入门 (Quickstart)
 
-## Scope
+### 1. 一行安装预编译 CLI（`cargo-binstall`）
 
-- Enumerate `/dev/dma_heap/*` without hard-coded Qualcomm heap names.
-- Allocate only from a caller-selected heap.
-- Map only the newly allocated DMA-BUF.
-- Bracket CPU access with `DMA_BUF_IOCTL_SYNC` through `dma-buf`.
-- Reject heap names containing `secure`, `qseecom`, or `protected` in the CLI.
-- Never inspect another process, expose physical addresses, switch page tables, or bypass SELinux/IOMMU.
-
-The protected-heap classification is intentionally conservative and name-based. Vendor policy remains authoritative. A successful CPU loopback proves allocation, mmap and CPU synchronization for that heap; it does **not** prove compatibility with a particular GPU/NPU/display importer.
-
-## Build
+未发布到 crates.io 时，直接通过 `--git` 从 GitHub Release 拉取预编译二进制（不回退源码编译）：
 
 ```bash
-export TMPDIR="$HOME/.buildtmp/tmp"
-cargo test --locked --offline
-cargo clippy --locked --offline -- -D warnings
-
-export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$ANDROID_NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android26-clang"
-cargo build --release --locked --target aarch64-linux-android
+cargo binstall --git https://github.com/lilyco-42/android-dma-rs --strategies crate-meta-data android-dma-rs
+android-dma-rs --version
+android-dma-rs policy
 ```
 
-`dma-heap 0.4.1` from crates.io does not compile for Android because its ioctl opcode is fixed to `u32`. `vendor/dma-heap` is upstream commit `9a52c08cff3272e05810e52250a980798fc4af16`, which uses target-correct `rustix::ioctl::Opcode`. The original MIT license is retained.
+- **支持预编译 Target**：`x86_64-unknown-linux-gnu`、`aarch64-linux-android`（其余平台可 `cargo install --git https://github.com/lilyco-42/android-dma-rs` 源码编译）。
+- **系统依赖**：Linux glibc 2.31+ 或 Android API 26+ (bionic)；跨进程内存扫描/写入需同 UID 或 `CAP_SYS_PTRACE` / root。
+- **升级方式**：再次执行上述 `cargo binstall --git ... --force` 命令即可。
 
-## Usage
+### 2. Android ARM64 独立 App（`lilyco-webview` APK）
+
+从 [GitHub Releases](https://github.com/lilyco-42/android-dma-rs/releases) 下载 `Android-DMA-Workbench-arm64.apk`（附 `SHA256SUMS-apk.txt`，当前为测试用本地开发密钥签名，非 Google Play 正式发布签名），或本机一键构建：
 
 ```bash
-android-dma-rs list
-android-dma-rs list /dev/dma_heap
-android-dma-rs probe /dev/dma_heap/system 4096
-android-dma-rs probe /dev/dma_heap/qcom,system 8192 90
+bash android-app/build.sh
+adb install -r target/apk/Android-DMA-Workbench-arm64.apk
+adb shell am start -n dev.lilyco.dma.workbench/org.lilyco.webview.MainActivity
 ```
 
-Output is JSON. `probe` is capped at 64 MiB and rejects size zero.
+App 内置 `libandroid_dma_server.so`、`libdma_time_shim.so`、`@lyco-team/lilyco-ui` 前端与 `liblilyco_webview_android.so` JNI 清单校验，完全离线运行于本机回环 `127.0.0.1:8742`。
 
-## Verified device
+### 3. 本机桌面控制台（`android-dma-server` + `lilyco-webview`）
 
-PJD110, Android 16, Linux `6.1.118-android14`, AArch64:
+```bash
+# 1) 启动无头 OpenAPI 3.1 + Scalar 后端（同时托管 web/dist）
+cargo run -p dma-server --bin android-dma-server
 
-- 12 DMA heaps discovered;
-- `CONFIG_DMA_SHARED_BUFFER=y`, `CONFIG_DMABUF_HEAPS=y`, `CONFIG_IOMMU_SUPPORT=y`;
-- `/dev/dma_heap/system`: 4096-byte pattern loopback passed;
-- `/dev/dma_heap/qcom,system`: 8192-byte pattern loopback passed;
-- Termux UID 10412 under the test device's KernelSU context: 16384-byte loopback passed;
-- protected heap probe rejected before allocation;
-- invalid size and missing heap root rejected.
+# 2) 浏览器访问 Web 控制台与 Scalar API 文档
+#    Web UI:      http://127.0.0.1:8742/
+#    Scalar Docs: http://127.0.0.1:8742/scalar
+#    OpenAPI 3.1: http://127.0.0.1:8742/openapi.json
 
-See [`docs/research.md`](docs/research.md) for the build-vs-buy decision and [`docs/crate-ecosystem.md`](docs/crate-ecosystem.md) for 123 crates verified through exact crates.io API endpoints.
-
-## License
-
-`MIT OR Apache-2.0`. Vendored components retain their own license and notices.
-
-## Local diagnostic plans
-
-`android-dma-rs check examples/system.toml` validates syntax, paths and limits without opening heaps. `android-dma-rs run examples/system.toml` executes the plan in order, stopping on the first error. Only character devices directly under `/dev/dma_heap` can be probed; custom roots are for listing only. Permission flags are access hints, not allocation guarantees.
-
-Version 1 accepts `repeat`, optional `interval_ms` (0–1000 between rounds), and one or more `[[probe]]` entries with `heap`, `bytes`, `pattern`. Limits: 64 KiB input, 64 probes total, 64 MiB per probe and 256 MiB cumulative requested bytes. No shell commands.
-
-`cargo run --features lilyco --bin android-dma-lilyco -- --schema` exports the optional router schema. `list`, `policy`, `maps`, and `elf_offset` are `T0` (`ReadOnly`); `probe` and `scan_i32` are `T1` (`Confirm`); `mem_write` is `T2` (`Token`); `inject_so` is `T3` (`NeverAuto`).
-
-## Workspace crates & mature ecosystem dependencies
-
-- `android-dma-rs`: DMA-BUF heap discovery/loopback (`dma-heap`, `dma-buf`), `clap` CLI, and optional `lilyco` typed router adapter.
-- `crates/dma-proc`: `/proc/<pid>/maps` parser (`procfs-core`), cross-process memory I/O (`nix::sys::uio::{process_vm_readv, process_vm_writev}` + `/proc/<pid>/mem` fallback), and ELF `PT_LOAD` load-bias/offset/symbol resolver (`object`, `hex`).
-- `crates/dma-scan`: Exact/AOB (`memchr`, `rayon`, `byteorder`), fuzzy with undo, XOR (known/adjacent/differential), encrypted correlation/paired/affine, and multi-level pointer chain scanner with snapshot restart revalidation.
-- `crates/dma-inject`: Local Rust `cdylib` loader (`libloading`), remote `dlopen` planner & `ptrace` injector (`nix::sys::ptrace`, `nix::sys::wait`), monotonic time-scaling hook engine + AArch64 trampoline.
-- `crates/dma-time-shim`: Standalone lock-free `LD_PRELOAD` `cdylib` (`libdma_time_shim.so`) using direct kernel syscalls (`SYS_clock_gettime`, `SYS_gettimeofday`, `SYS_nanosleep`) safe during early Android bionic init.
-- `crates/dma-script`: Declarative TOML workflow engine (`toml`, `serde`, `hex`) with T0–T3 policy enforcement and Linux capability inspection (`caps`, `nix`).
-- `crates/dma-server`: Headless loopback OpenAPI 3.1 REST server (`axum`, `utoipa`, `utoipa-scalar`, `tower-http`) serving `/openapi.json`, `/scalar`, and the `@lyco-team/lilyco-ui` web console (`web/`).
-- `android-app/`: Zero-Gradle `lilyco-webview` Android ARM64 APK packager (`bash android-app/build.sh` → `target/apk/Android-DMA-Workbench-arm64.apk`).
-
-## AI / Agent Out-of-the-Box Usage
-
-Other AI agents (Claude, Codex, Cursor, Gemini CLI, DSH, or any MCP / OpenAPI client) can use this toolkit directly:
-
-1. **Agent Skill**: Copy or symlink [`skills/android-dma/SKILL.md`](skills/android-dma/SKILL.md) into `~/.agents/skills/android-dma/SKILL.md`.
-2. **MCP Server**: Use [`mcp.example.json`](mcp.example.json) (`android-dma-lilyco --mcp`) with built-in T0–T3 `SafetyTier` enforcement (`android-dma-lilyco --schema` prints all schemas).
-3. **OpenAPI 3.1 + Scalar**: Point any HTTP/OpenAPI agent at `http://127.0.0.1:8742/openapi.json` (or `/scalar` for interactive docs). To target the Android App directly over wireless/USB ADB: `adb -s <SERIAL> forward tcp:8742 tcp:8742`.
-
-## Reusable DMA-BUF
-
-```rust
-use android_dma_rs::{Access, OwnedBuffer};
-use std::time::Duration;
-let mut buf = OwnedBuffer::allocate("/dev/dma_heap/system", 4097)?;
-buf.fill(0, buf.size(), 0)?;
-buf.write(4095, &[42, 43])?;
-let device_fd = buf.export()?; // independently owned, same backing storage
-// Submit via your device API and wait for its explicit completion if needed.
-if buf.wait(Access::Read, Duration::from_secs(1))? {
-    assert_eq!(buf.read(4095, 2)?, [42, 43]);
-}
-# Ok::<(), android_dma_rs::Error>(())
+# 3) 或注册进 lilyco-webview 桌面窗口
+lilyco-webview-manager register apps/android-dma.toml
+lilyco-webview-manager launch com.lilyco.android-dma
 ```
 
-`AsFd` borrows, `export` duplicates, `into_fd` transfers ownership. CPU access maps lazily and synchronizes each call. `unmap` releases the CPU mapping without freeing the allocation. Bounds exclude page padding. Only non-protected character devices directly under `/dev/dma_heap` are accepted; the 64 MiB cap applies per allocation. `wait` observes implicit fences (read waits for writers, write waits for readers and writers); it does not prevent new submissions. Serialize access and handle explicit device fences separately. No hardware submission is performed by this crate.
+### 4. AI Agent 开箱即用（Skill · MCP · OpenAPI 3.1 · 无线 ADB）
 
-Run `cargo test --locked -- --include-ignored` on a host with an accessible system heap.
+- **Agent Skill**：将 [`skills/android-dma/SKILL.md`](skills/android-dma/SKILL.md) 链接至 `~/.agents/skills/android-dma/SKILL.md`。
+- **MCP stdio 服务**：参考 [`mcp.example.json`](mcp.example.json) 运行 `android-dma-lilyco --mcp`（`android-dma-lilyco --schema` 导出完整 Schema；内置 T0 `ReadOnly` / T1 `Confirm` / T2 `Token` / T3 `NeverAuto` 门控）。
+- **直连手机 App**：手机打开 **DMA Workbench** 后，电脑执行 `adb -s <SERIAL> forward tcp:8742 tcp:8742`，任意 OpenAPI/HTTP Agent 即可直接访问 `http://127.0.0.1:8742/openapi.json`。
 
-## Android Adreno hardware probe
+### 5. 常用 CLI 与声明式 TOML 工作流
 
-Set `ANDROID_NDK` to the NDK root on Linux x86_64. Requires arm64 Android 11+, shell access to the system heap and Qualcomm OpenCL with `cl_qcom_dmabuf_host_ptr`.
-
-```sh
-bash tools/android/build.sh
-adb push target/aarch64-linux-android/debug/examples/device-probe /data/local/tmp/device-probe
-adb shell 'chmod 700 /data/local/tmp/device-probe && /data/local/tmp/device-probe'
+```bash
+android-dma-rs list                                         # T0: 枚举 /dev/dma_heap/*
+android-dma-rs probe /dev/dma_heap/system 4096              # T1: 自有 DMA-BUF CPU SYNC 回环
+android-dma-rs maps <PID> libil2cpp                         # T0: 解析 /proc/<pid>/maps 与模块
+android-dma-rs elf /system/lib64/libc.so 0x7000000000 clock_gettime  # T0: ELF load bias 与符号
+android-dma-rs scan-i32 <PID> 100 32                        # T1: 精确 i32 扫描
+android-dma-rs scan-aob <PID> "48 8B ?? 10" 32              # T1: 通配符 AOB 扫描
+android-dma-rs ptr-scan <PID> 0x7000001000 3 0x1000         # T1: 多级指针链反向扫描
+android-dma-rs script-check examples/workflow.toml          # T0: 静态校验与定级
+android-dma-rs script-run examples/workflow.toml --allow-tier T1
 ```
 
-This submits a GPU-only XOR kernel over two imported DMA-BUFs and checks 1 MiB plus source integrity after completion. The OpenCL event measures kernel time only. This verifies shared-buffer operation, not absence of internal driver copies or use of a particular DMA engine. NNAPI devices are listed, not executed.
+## Workspace 架构与成熟 Rust 生态
+
+- `android-dma-rs`: DMA-BUF 堆发现/回环（`dma-heap`、`dma-buf`）、`clap` CLI 与 `lilyco` 强类型 MCP 路由适配。
+- `crates/dma-proc`: `/proc/<pid>/maps` 解析（`procfs-core`）、跨进程读写（`nix::sys::uio::{process_vm_readv, process_vm_writev}` + `/proc/<pid>/mem` 回退）、ELF `PT_LOAD` load bias/偏移/符号解析（`object`、`hex`）。
+- `crates/dma-scan`: 精确/AOB（`memchr`、`rayon`、`byteorder`）、有状态模糊扫描（含撤销）、XOR（已知/相邻槽位/差分未知键）、加密关联/仿射/成对校验扫描、多级指针链扫描与重启复验。
+- `crates/dma-inject`: 本地 Rust `cdylib` 装载（`libloading`）、远程 `dlopen` 规划与 `ptrace` 注入（`nix`）、单调时间缩放与 AArch64 跳转跳板编码。
+- `crates/dma-time-shim`: 独立无锁 `LD_PRELOAD` 动态库（`libdma_time_shim.so`），直接调用内核 `SYS_clock_gettime` / `SYS_gettimeofday` / `SYS_nanosleep`，避免 Android bionic 早期初始化递归。
+- `crates/dma-script`: 声明式 TOML 工作流引擎（`toml`、`serde`、`hex`）与 T0–T3 权限/Capabilities 门控（`caps`、`nix`）。
+- `crates/dma-server`: 无头回环 OpenAPI 3.1 REST 服务（`axum`、`utoipa`、`utoipa-scalar`、`tower-http`），托管 `web/`（`@lyco-team/lilyco-ui` + Clarity `CommandPalette`）。
+- `android-app/`: 零 Gradle `lilyco-webview` Android ARM64 APK 构建链路。
+
+## 实测矩阵与已知边界
+
+| 平台 / 产物 | 测试状态 | 说明 |
+|---|---|---|
+| Linux `x86_64` (CLI / Server / Web) | **已实测** | 30 项单测、Clippy 0 警告、Chromium 320/390/768/1440px 明暗双语零溢出、Fuzzy/ELF/Scalar 实测 |
+| Android 16 `aarch64` (PJD110 无线 ADB) | **已实测** | `policy`/`list`/`probe`/`maps`/`elf`/`scan-i32`/`LD_PRELOAD libdma_time_shim.so`/`android-dma-server` + APK 安装启动全通过 |
+| Windows / macOS / iOS / HarmonyOS | **未实测** | 依赖 Linux `/proc` 与 `dma-heap`，暂不面向非 Linux/Android 宿主 |
+
+## 文档与许可
+
+- [`docs/research.md`](docs/research.md) — Build-vs-buy 调研
+- [`docs/crate-ecosystem.md`](docs/crate-ecosystem.md) & [`docs/process-memory-crates.md`](docs/process-memory-crates.md) — crates.io 生态核验记录
+- License: `MIT OR Apache-2.0`（`vendor/dma-heap` 保留原 MIT 许可）。
