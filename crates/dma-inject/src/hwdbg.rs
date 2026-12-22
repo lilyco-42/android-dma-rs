@@ -50,7 +50,7 @@ pub fn encode_arm64_dbg_ctrl(kind: HwBreakpointKind, len_bytes: u8) -> Result<u3
 
 #[cfg(target_arch = "aarch64")]
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct UserHwdebugState {
     dbg_info: u32,
     pad: u32,
@@ -64,17 +64,6 @@ struct UserHwdebugReg {
     addr: u64,
     ctrl: u32,
     pad: u32,
-}
-
-#[cfg(target_arch = "aarch64")]
-impl Default for UserHwdebugState {
-    fn default() -> Self {
-        Self {
-            dbg_info: 0,
-            pad: 0,
-            dbg_regs: [UserHwdebugReg::default(); 16],
-        }
-    }
 }
 
 /// Query hardware breakpoint (BRP) and watchpoint (WRP) slot counts via standard Linux `ptrace`.
