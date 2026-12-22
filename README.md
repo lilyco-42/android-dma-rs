@@ -70,8 +70,19 @@ Version 1 accepts `repeat`, optional `interval_ms` (0–1000 between rounds), an
 - `android-dma-rs`: DMA-BUF heap discovery/loopback (`dma-heap`, `dma-buf`), `clap` CLI, and optional `lilyco` typed router adapter.
 - `crates/dma-proc`: `/proc/<pid>/maps` parser (`procfs-core`), cross-process memory I/O (`nix::sys::uio::{process_vm_readv, process_vm_writev}` + `/proc/<pid>/mem` fallback), and ELF `PT_LOAD` load-bias/offset/symbol resolver (`object`, `hex`).
 - `crates/dma-scan`: Exact/AOB (`memchr`, `rayon`, `byteorder`), fuzzy with undo, XOR (known/adjacent/differential), encrypted correlation/paired/affine, and multi-level pointer chain scanner with snapshot restart revalidation.
-- `crates/dma-inject`: Local Rust `cdylib` loader (`libloading`), remote `dlopen` planner & `ptrace` injector (`nix::sys::ptrace`, `nix::sys::wait`), monotonic time-scaling hook engine + AArch64 trampoline (`--features preload-shim` builds `libdma_inject.so`).
+- `crates/dma-inject`: Local Rust `cdylib` loader (`libloading`), remote `dlopen` planner & `ptrace` injector (`nix::sys::ptrace`, `nix::sys::wait`), monotonic time-scaling hook engine + AArch64 trampoline.
+- `crates/dma-time-shim`: Standalone lock-free `LD_PRELOAD` `cdylib` (`libdma_time_shim.so`) using direct kernel syscalls (`SYS_clock_gettime`, `SYS_gettimeofday`, `SYS_nanosleep`) safe during early Android bionic init.
 - `crates/dma-script`: Declarative TOML workflow engine (`toml`, `serde`, `hex`) with T0–T3 policy enforcement and Linux capability inspection (`caps`, `nix`).
+- `crates/dma-server`: Headless loopback OpenAPI 3.1 REST server (`axum`, `utoipa`, `utoipa-scalar`, `tower-http`) serving `/openapi.json`, `/scalar`, and the `@lyco-team/lilyco-ui` web console (`web/`).
+- `android-app/`: Zero-Gradle `lilyco-webview` Android ARM64 APK packager (`bash android-app/build.sh` → `target/apk/Android-DMA-Workbench-arm64.apk`).
+
+## AI / Agent Out-of-the-Box Usage
+
+Other AI agents (Claude, Codex, Cursor, Gemini CLI, DSH, or any MCP / OpenAPI client) can use this toolkit directly:
+
+1. **Agent Skill**: Copy or symlink [`skills/android-dma/SKILL.md`](skills/android-dma/SKILL.md) into `~/.agents/skills/android-dma/SKILL.md`.
+2. **MCP Server**: Use [`mcp.example.json`](mcp.example.json) (`android-dma-lilyco --mcp`) with built-in T0–T3 `SafetyTier` enforcement (`android-dma-lilyco --schema` prints all schemas).
+3. **OpenAPI 3.1 + Scalar**: Point any HTTP/OpenAPI agent at `http://127.0.0.1:8742/openapi.json` (or `/scalar` for interactive docs). To target the Android App directly over wireless/USB ADB: `adb -s <SERIAL> forward tcp:8742 tcp:8742`.
 
 ## Reusable DMA-BUF
 
