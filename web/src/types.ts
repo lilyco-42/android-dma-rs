@@ -109,5 +109,14 @@ export interface PointerScanResponse {
   }>;
 }
 
+export interface DisasmResponse {
+  count: number;
+  instructions: Array<{
+    addr_hex: string;
+    bytes_hex: string;
+    text: string;
+  }>;
+}
+
 export type I18nDict = Record<string, string>;
 export type I18nBundle = Record<ResolvedLang, I18nDict>;

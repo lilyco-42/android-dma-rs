@@ -48,6 +48,8 @@ export const FALLBACK_I18N: I18nBundle = {
     btn_fuzzy_undo: "撤销上一步",
     ptr_title: "多级指针链反向扫描",
     btn_ptr_scan: "扫描指针链",
+    disasm_title: "AArch64 反汇编器 (yaxpeax-arm)",
+    btn_disasm: "反汇编",
   },
   en: {
     app_title: "Android DMA Workbench",
@@ -96,6 +98,8 @@ export const FALLBACK_I18N: I18nBundle = {
     btn_fuzzy_undo: "Undo",
     ptr_title: "Multi-Level Pointer Chain Scanner",
     btn_ptr_scan: "Scan Pointer Chains",
+    disasm_title: "AArch64 Disassembler (yaxpeax-arm)",
+    btn_disasm: "Disassemble",
   },
 };
 

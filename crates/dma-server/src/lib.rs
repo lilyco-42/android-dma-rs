@@ -34,6 +34,10 @@ pub struct AppState {
         routes::maps,
         routes::elf,
         routes::mem_read,
+        routes::read_string_handler,
+        routes::dump_module_handler,
+        routes::disasm_handler,
+        routes::hwdbg_caps_handler,
         routes::scan_exact_handler,
         routes::scan_xor_handler,
         routes::fuzzy_init,
@@ -55,6 +59,15 @@ pub struct AppState {
         dto::ElfResponse,
         dto::MemReadRequest,
         dto::MemReadResponse,
+        dto::ReadStringRequest,
+        dto::ReadStringResponse,
+        dto::DumpModuleRequest,
+        dto::DumpModuleResponse,
+        dto::DisasmRequest,
+        dto::DisasmItem,
+        dto::DisasmResponse,
+        dto::HwdbgCapsRequest,
+        dto::HwdbgCapsResponse,
         dto::ExactScanRequest,
         dto::ScanHitItem,
         dto::ScanResponse,
@@ -95,6 +108,10 @@ pub fn build_router(state: AppState, static_dir: Option<PathBuf>) -> Router {
         .route("/api/maps", post(routes::maps))
         .route("/api/elf", post(routes::elf))
         .route("/api/mem/read", post(routes::mem_read))
+        .route("/api/mem/read-string", post(routes::read_string_handler))
+        .route("/api/mem/dump-module", post(routes::dump_module_handler))
+        .route("/api/disasm", post(routes::disasm_handler))
+        .route("/api/hwdbg/caps", post(routes::hwdbg_caps_handler))
         .route("/api/scan/exact", post(routes::scan_exact_handler))
         .route("/api/scan/xor", post(routes::scan_xor_handler))
         .route("/api/scan/fuzzy/init", post(routes::fuzzy_init))

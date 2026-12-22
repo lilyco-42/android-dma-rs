@@ -1,6 +1,7 @@
 //! Dynamic Rust `.so` (`cdylib`) loader, ptrace remote linker/dlopen injector,
 //! and time syscall/library hook engine (`clock_gettime`, `gettimeofday`, `nanosleep`).
 
+pub mod hwdbg;
 pub mod loader;
 pub mod ptrace;
 pub mod time_hook;
@@ -31,6 +32,7 @@ pub enum InjectError {
     InvalidTimeScale(f64),
 }
 
+pub use hwdbg::{encode_arm64_dbg_ctrl, query_hw_debug_caps, HwBreakpointKind, HwDebugCaps};
 pub use loader::{LocalRustModule, PluginContext};
 pub use ptrace::{plan_remote_dlopen, PtraceInjector, RemoteInjectPlan, RemoteInjectResult};
 pub use time_hook::{
