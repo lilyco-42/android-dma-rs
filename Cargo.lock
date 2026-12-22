@@ -19,6 +19,7 @@ dependencies = [
  "dma-buf",
  "dma-heap",
  "dma-inject",
+ "dma-kernel",
  "dma-proc",
  "dma-scan",
  "dma-script",
@@ -380,6 +381,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "dma-kernel"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "serde",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "dma-proc"
 version = "0.1.0"
 dependencies = [
@@ -413,6 +423,7 @@ version = "0.1.0"
 dependencies = [
  "caps",
  "dma-inject",
+ "dma-kernel",
  "dma-proc",
  "dma-scan",
  "hex",
@@ -431,6 +442,7 @@ dependencies = [
  "axum",
  "clap",
  "dma-inject",
+ "dma-kernel",
  "dma-proc",
  "dma-scan",
  "dma-script",

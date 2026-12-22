@@ -1,0 +1,13 @@
+[package]
+name = "dma-kernel"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Userspace protocol client for the LSDriver ARM64 kernel module (Linux-android-arm64 parity)"
+
+[dependencies]
+libc.workspace = true
+serde.workspace = true
+thiserror.workspace = true

@@ -4,22 +4,34 @@ use crate::dto::{
     ApiErrorBody, DisasmItem, DisasmRequest, DisasmResponse, DumpModuleRequest, DumpModuleResponse,
     ElfRequest, ElfResponse, ExactScanRequest, FuzzyCandidateItem, FuzzyInitRequest,
     FuzzyRefineRequest, FuzzySessionResponse, HealthResponse, HwdbgCapsRequest, HwdbgCapsResponse,
-    MapsRequest, MapsResponse, MemReadRequest, MemReadResponse, ModuleItem, ModuleResolveRequest,
-    ModuleResolveResponse, ModuleSegmentItem, PointerChainItem, PointerScanRequest,
-    PointerScanResponse, ReadStringRequest, ReadStringResponse, RegionItem, ScanHitItem,
-    ScanRegionsRequest, ScanRegionsResponse, ScanResponse, ScriptCheckRequest, ScriptCheckResponse,
-    ScriptRunRequest, SignatureCreateRequest, SignatureCreateResponse, SignatureFilterRequest,
+    KernelBpRemoveRequest, KernelBpSetRequest, KernelBpStatusResponse, KernelClosedResponse,
+    KernelEnvRequest, KernelEnvResponse, KernelGnssReportRequest, KernelGyroReportRequest,
+    KernelInfoRequest, KernelInfoResponse, KernelMemReadRequest, KernelMemReadResponse,
+    KernelMemWriteRequest, KernelMemWriteResponse, KernelModuleDto, KernelMonitorRequest,
+    KernelMonitorResponse, KernelNullResponse, KernelOpStatusResponse, KernelOpenRequest,
+    KernelOpenResponse, KernelRangeDto, KernelReadStringRequest, KernelReadStringResponse,
+    KernelSegmentDto, KernelStatusResponse, KernelTouchEventRequest, KernelTouchEventResponse,
+    KernelTouchInitRequest, KernelTouchInitResponse, MapsRequest, MapsResponse, MemReadRequest,
+    MemReadResponse, ModuleItem, ModuleResolveRequest, ModuleResolveResponse, ModuleSegmentItem,
+    PointerChainItem, PointerScanRequest, PointerScanResponse, ReadStringRequest,
+    ReadStringResponse, RegionItem, ScanHitItem, ScanRegionsRequest, ScanRegionsResponse,
+    ScanResponse, ScriptCheckRequest, ScriptCheckResponse, ScriptRunRequest,
+    SignatureCreateRequest, SignatureCreateResponse, SignatureFilterRequest,
     SignatureFilterResponse, SignatureMatchRequest, SignatureMatchesResponse, SignatureScanRequest,
     TargetFindRequest, TargetPidResponse, TargetSelectRequest, TimeHookPlanRequest,
     TimeHookPlanResponse, XorScanRequest,
 };
-use crate::AppState;
+use crate::{AppState, KernelSession};
 use android_dma_rs::{list_heaps, DEFAULT_HEAP_ROOT};
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use dma_inject::{encode_aarch64_abs_jump, query_hw_debug_caps, TimeScaleController};
+use dma_kernel::{
+    BreakPointSpec, KernelDriver, KernelError, KernelOptions, MonitorResult, RequestOp,
+    REQUEST_ADDRESS,
+};
 use dma_proc::elf::{resolve_symbol_in_file, ElfLayout};
 use dma_proc::{
     collect_scan_regions, disassemble_aarch64, dump_module_to_file, find_pid_by_package,
@@ -33,6 +45,7 @@ use dma_scan::{
     write_signature_file_with_fallback, BytePattern, ExactQuery, FuzzyCondition, FuzzySession,
     PointerMap, PointerScanConfig, TypedValue, ValueType, SIG_DEFAULT_FILE,
 };
+use dma_script::script::decode_hex_bytes;
 use dma_script::{inspect_capabilities, SecurityPolicy, SecurityTier, WorkflowScript};
 use std::collections::BTreeMap;
 use std::str::FromStr;
@@ -63,6 +76,14 @@ impl ApiError {
     fn internal(code: &'static str, msg: impl Into<String>) -> Self {
         Self {
             status: StatusCode::INTERNAL_SERVER_ERROR,
+            code,
+            message: msg.into(),
+        }
+    }
+
+    fn unavailable(code: &'static str, msg: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::SERVICE_UNAVAILABLE,
             code,
             message: msg.into(),
         }
@@ -1038,4 +1059,711 @@ pub async fn signature_match(
         matches: hits.iter().map(|a| format!("0x{a:X}")).collect(),
         appended_to: None,
     }))
+}
+
+// ---------------------------------------------------------------------------
+// LSDriver kernel-mode handlers (persistent session in AppState.kernel)
+// ---------------------------------------------------------------------------
+
+fn kernel_err(err: KernelError) -> ApiError {
+    match err {
+        KernelError::ConnectTimeout(_) | KernelError::RequestTimeout(..) => {
+            ApiError::unavailable("KERNEL_UNAVAILABLE", err.to_string())
+        }
+        other => ApiError::bad_request("KERNEL_ERROR", other.to_string()),
+    }
+}
+
+async fn lock_kernel(
+    state: &AppState,
+) -> Result<tokio::sync::MutexGuard<'_, Option<KernelSession>>, ApiError> {
+    Ok(state.kernel.lock().await)
+}
+
+async fn ensure_kernel_open(
+    state: &AppState,
+    pid: Option<u32>,
+) -> Result<tokio::sync::MutexGuard<'_, Option<KernelSession>>, ApiError> {
+    let mut guard = lock_kernel(state).await?;
+    if guard.is_none() {
+        let options = KernelOptions {
+            target_pid: pid,
+            ..Default::default()
+        };
+        let driver = KernelDriver::open(options).map_err(kernel_err)?;
+        *guard = Some(KernelSession {
+            driver,
+            touch_initialized: false,
+            gyro_initialized: false,
+            gnss_initialized: false,
+        });
+    } else if let Some(pid) = pid {
+        if let Some(session) = guard.as_mut() {
+            session.driver.set_target_pid(pid);
+        }
+    }
+    Ok(guard)
+}
+
+fn bp_kind(kind: &str) -> Result<&'static str, ApiError> {
+    match kind.to_ascii_lowercase().as_str() {
+        "hwbp" => Ok("hwbp"),
+        "ptebp" => Ok("ptebp"),
+        "stepbp" => Ok("stepbp"),
+        other => Err(ApiError::bad_request(
+            "INVALID_BP_KIND",
+            format!("unknown breakpoint kind `{other}` (expected hwbp|ptebp|stepbp)"),
+        )),
+    }
+}
+
+fn monitor_dto(res: MonitorResult) -> KernelMonitorResponse {
+    KernelMonitorResponse {
+        op: res.op.name().to_string(),
+        tgid: res.tgid,
+        status: res.status,
+        sent: res.sent,
+    }
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/kernel/open",
+    request_body = KernelOpenRequest,
+    responses((status = 200, body = KernelOpenResponse), (status = 400, body = ApiErrorBody), (status = 503, body = ApiErrorBody))
+)]
+pub async fn kernel_open(
+    State(state): State<AppState>,
+    Json(req): Json<KernelOpenRequest>,
+) -> Result<Json<KernelOpenResponse>, ApiError> {
+    let mut guard = lock_kernel(&state).await?;
+    if let Some(session) = guard.as_mut() {
+        if let Some(pid) = req.pid {
+            session.driver.set_target_pid(pid);
+        }
+        if let Some(slots) = req.touch_slots {
+            let res = session.driver.init_touch(slots).map_err(kernel_err)?;
+            session.touch_initialized = res.status == 0 && slots > 0;
+        }
+        if req.init_gyro == Some(true) && !session.gyro_initialized {
+            let status = session.driver.init_gyro().map_err(kernel_err)?;
+            session.gyro_initialized = status == 0;
+        }
+        if req.init_gnss == Some(true) && !session.gnss_initialized {
+            let status = session.driver.init_gnss().map_err(kernel_err)?;
+            session.gnss_initialized = status == 0;
+        }
+    } else {
+        let mut options = KernelOptions {
+            target_pid: req.pid,
+            ..Default::default()
+        };
+        if let Some(slots) = req.touch_slots {
+            options.touch_slots = slots;
+        }
+        if let Some(v) = req.init_gyro {
+            options.init_gyro = v;
+        }
+        if let Some(v) = req.init_gnss {
+            options.init_gnss = v;
+        }
+        if let Some(ms) = req.connect_timeout_ms {
+            options.connect_timeout = std::time::Duration::from_millis(ms);
+        }
+        if let Some(ms) = req.request_timeout_ms {
+            options.request_timeout = if ms == 0 {
+                None
+            } else {
+                Some(std::time::Duration::from_millis(ms))
+            };
+        }
+        let touch_initialized = options.touch_slots > 0;
+        let gyro_initialized = options.init_gyro;
+        let gnss_initialized = options.init_gnss;
+        let driver = KernelDriver::open(options).map_err(kernel_err)?;
+        *guard = Some(KernelSession {
+            driver,
+            touch_initialized,
+            gyro_initialized,
+            gnss_initialized,
+        });
+    }
+    let session = guard.as_ref().expect("kernel session opened");
+    Ok(Json(KernelOpenResponse {
+        connected: true,
+        request_obj_size: std::mem::size_of::<dma_kernel::RequestObj>(),
+        request_address_hex: format!("{REQUEST_ADDRESS:#x}"),
+        pid: session.driver.target_pid(),
+        touch_initialized: session.touch_initialized,
+        gyro_initialized: session.gyro_initialized,
+        gnss_initialized: session.gnss_initialized,
+    }))
+}
+
+#[utoipa::path(get, path = "/api/kernel/status", responses((status = 200, body = KernelStatusResponse)))]
+pub async fn kernel_status(
+    State(state): State<AppState>,
+) -> Result<Json<KernelStatusResponse>, ApiError> {
+    let guard = lock_kernel(&state).await?;
+    match guard.as_ref() {
+        Some(session) => Ok(Json(KernelStatusResponse {
+            open: true,
+            pid: Some(session.driver.target_pid()),
+            touch_initialized: session.touch_initialized,
+            gyro_initialized: session.gyro_initialized,
+            gnss_initialized: session.gnss_initialized,
+        })),
+        None => Ok(Json(KernelStatusResponse {
+            open: false,
+            pid: None,
+            touch_initialized: false,
+            gyro_initialized: false,
+            gnss_initialized: false,
+        })),
+    }
+}
+
+#[utoipa::path(post, path = "/api/kernel/close", responses((status = 200, body = KernelClosedResponse), (status = 503, body = ApiErrorBody)))]
+pub async fn kernel_close(
+    State(state): State<AppState>,
+) -> Result<Json<KernelClosedResponse>, ApiError> {
+    let mut guard = lock_kernel(&state).await?;
+    let Some(mut session) = guard.take() else {
+        return Ok(Json(KernelClosedResponse { closed: false }));
+    };
+    let res = session.driver.kernel_exit().map_err(kernel_err);
+    res?;
+    Ok(Json(KernelClosedResponse { closed: true }))
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/kernel/info",
+    request_body = KernelInfoRequest,
+    responses((status = 200, body = KernelInfoResponse), (status = 400, body = ApiErrorBody), (status = 503, body = ApiErrorBody))
+)]
+pub async fn kernel_info(
+    State(state): State<AppState>,
+    Json(req): Json<KernelInfoRequest>,
+) -> Result<Json<KernelInfoResponse>, ApiError> {
+    let mut guard = ensure_kernel_open(&state, req.pid).await?;
+    let session = guard
+        .as_mut()
+        .ok_or_else(|| ApiError::internal("KERNEL_STATE", "missing session"))?;
+    let info = session.driver.memory_info().map_err(kernel_err)?;
+    let scan = info.scan_regions();
+    let modules: Vec<KernelModuleDto> = info
+        .modules
+        .into_iter()
+        .map(|m| KernelModuleDto {
+            name: m.name,
+            segments: m
+                .segments
+                .into_iter()
+                .map(|s| KernelSegmentDto {
+                    index: s.index,
+                    prot: s.prot,
+                    start_hex: format!("{:#x}", s.start),
+                    end_hex: format!("{:#x}", s.end),
+                })
+                .collect(),
+        })
+        .collect();
+    let regions: Vec<KernelRangeDto> = info
+        .regions
+        .iter()
+        .map(|r| KernelRangeDto {
+            start_hex: format!("{:#x}", r.start),
+            end_hex: format!("{:#x}", r.end),
+        })
+        .collect();
+    let scan_regions: Vec<KernelRangeDto> = scan
+        .into_iter()
+        .map(|r| KernelRangeDto {
+            start_hex: format!("{:#x}", r.start),
+            end_hex: format!("{:#x}", r.end),
+        })
+        .collect();
+    let pid = session.driver.target_pid();
+    let module_count = modules.len();
+    let region_count = regions.len();
+    let scan_region_count = scan_regions.len();
+    Ok(Json(KernelInfoResponse {
+        pid,
+        module_count,
+        region_count,
+        modules,
+        regions,
+        scan_regions,
+        scan_region_count,
+    }))
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/kernel/mem/read",
+    request_body = KernelMemReadRequest,
+    responses((status = 200, body = KernelMemReadResponse), (status = 400, body = ApiErrorBody), (status = 503, body = ApiErrorBody))
+)]
+pub async fn kernel_mem_read(
+    State(state): State<AppState>,
+    Json(req): Json<KernelMemReadRequest>,
+) -> Result<Json<KernelMemReadResponse>, ApiError> {
+    if req.len == 0 || req.len > 1024 * 1024 {
+        return Err(ApiError::bad_request(
+            "INVALID_LEN",
+            "kernel read len must be between 1 and 1048576 bytes",
+        ));
+    }
+    let addr = parse_hex_u64(&req.addr_hex)?;
+    let mut guard = ensure_kernel_open(&state, req.pid).await?;
+    let session = guard
+        .as_mut()
+        .ok_or_else(|| ApiError::internal("KERNEL_STATE", "missing session"))?;
+    let (bytes, bytes_read) = session
+        .driver
+        .read_bytes_with_count(addr, req.len)
+        .map_err(kernel_err)?;
+    Ok(Json(KernelMemReadResponse {
+        pid: session.driver.target_pid(),
+        addr_hex: format!("{addr:#x}"),
+        len: req.len,
+        bytes_read,
+        hex: hex::encode(bytes),
+    }))
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/kernel/mem/write",
+    request_body = KernelMemWriteRequest,
+    responses((status = 200, body = KernelMemWriteResponse), (status = 400, body = ApiErrorBody), (status = 503, body = ApiErrorBody))
+)]
+pub async fn kernel_mem_write(
+    State(state): State<AppState>,
+    Json(req): Json<KernelMemWriteRequest>,
+) -> Result<Json<KernelMemWriteResponse>, ApiError> {
+    let addr = parse_hex_u64(&req.addr_hex)?;
+    let bytes = decode_hex_bytes(&req.hex_bytes)
+        .map_err(|e| ApiError::bad_request("INVALID_HEX", e.to_string()))?;
+    if bytes.is_empty() {
+        return Err(ApiError::bad_request("INVALID_HEX", "hex_bytes is empty"));
+    }
+    let mut guard = ensure_kernel_open(&state, req.pid).await?;
+    let session = guard
+        .as_mut()
+        .ok_or_else(|| ApiError::internal("KERNEL_STATE", "missing session"))?;
+    let written = session
+        .driver
+        .vmem_write(addr, &bytes)
+        .map_err(kernel_err)?;
+    Ok(Json(KernelMemWriteResponse {
+        pid: session.driver.target_pid(),
+        addr_hex: format!("{addr:#x}"),
+        written,
+    }))
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/kernel/read-string",
+    request_body = KernelReadStringRequest,
+    responses((status = 200, body = KernelReadStringResponse), (status = 400, body = ApiErrorBody), (status = 503, body = ApiErrorBody))
+)]
+pub async fn kernel_read_string(
+    State(state): State<AppState>,
+    Json(req): Json<KernelReadStringRequest>,
+) -> Result<Json<KernelReadStringResponse>, ApiError> {
+    let addr = parse_hex_u64(&req.addr_hex)?;
+    let max_len = req.max_len.unwrap_or(128);
+    if max_len == 0 || max_len > 4096 {
+        return Err(ApiError::bad_request(
+            "INVALID_LEN",
+            "max_len must be between 1 and 4096",
+        ));
+    }
+    let mut guard = ensure_kernel_open(&state, req.pid).await?;
+    let session = guard
+        .as_mut()
+        .ok_or_else(|| ApiError::internal("KERNEL_STATE", "missing session"))?;
+    let value = session
+        .driver
+        .read_string(addr, max_len)
+        .map_err(kernel_err)?;
+    Ok(Json(KernelReadStringResponse {
+        pid: session.driver.target_pid(),
+        addr_hex: format!("{addr:#x}"),
+        value,
+    }))
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/kernel/touch/init",
+    request_body = KernelTouchInitRequest,
+    responses((status = 200, body = KernelTouchInitResponse), (status = 400, body = ApiErrorBody), (status = 503, body = ApiErrorBody))
+)]
+pub async fn kernel_touch_init(
+    State(state): State<AppState>,
+    Json(req): Json<KernelTouchInitRequest>,
+) -> Result<Json<KernelTouchInitResponse>, ApiError> {
+    let mut guard = ensure_kernel_open(&state, None).await?;
+    let session = guard
+        .as_mut()
+        .ok_or_else(|| ApiError::internal("KERNEL_STATE", "missing session"))?;
+    let res = session
+        .driver
+        .init_touch(req.touch_slots)
+        .map_err(kernel_err)?;
+    session.touch_initialized = res.status == 0 && req.touch_slots > 0;
+    Ok(Json(KernelTouchInitResponse {
+        status: res.status,
+        slots: res.slots,
+        position_x: res.position_x,
+        position_y: res.position_y,
+    }))
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/kernel/touch/event",
+    request_body = KernelTouchEventRequest,
+    responses((status = 200, body = KernelTouchEventResponse), (status = 400, body = ApiErrorBody), (status = 503, body = ApiErrorBody))
+)]
+pub async fn kernel_touch_event(
+    State(state): State<AppState>,
+    Json(req): Json<KernelTouchEventRequest>,
+) -> Result<Json<KernelTouchEventResponse>, ApiError> {
+    let action = req.action.to_ascii_lowercase();
+    let mut guard = ensure_kernel_open(&state, None).await?;
+    let session = guard
+        .as_mut()
+        .ok_or_else(|| ApiError::internal("KERNEL_STATE", "missing session"))?;
+    let outcome = match action.as_str() {
+        "down" | "move" => {
+            let x = req
+                .x
+                .ok_or_else(|| ApiError::bad_request("INVALID_ARGS", "x is required"))?;
+            let y = req
+                .y
+                .ok_or_else(|| ApiError::bad_request("INVALID_ARGS", "y is required"))?;
+            let sw = req
+                .screen_width
+                .ok_or_else(|| ApiError::bad_request("INVALID_ARGS", "screen_width is required"))?;
+            let sh = req.screen_height.ok_or_else(|| {
+                ApiError::bad_request("INVALID_ARGS", "screen_height is required")
+            })?;
+            if action == "down" {
+                session
+                    .driver
+                    .touch_down(req.slot, x, y, sw, sh)
+                    .map_err(kernel_err)?
+            } else {
+                session
+                    .driver
+                    .touch_move(req.slot, x, y, sw, sh)
+                    .map_err(kernel_err)?
+            }
+        }
+        "up" => session.driver.touch_up(req.slot).map_err(kernel_err)?,
+        other => {
+            return Err(ApiError::bad_request(
+                "INVALID_ACTION",
+                format!("unknown touch action `{other}` (expected down|move|up)"),
+            ))
+        }
+    };
+    Ok(Json(KernelTouchEventResponse {
+        sent: outcome.sent,
+        slot: outcome.slot,
+        mapped_x: outcome.mapped_x,
+        mapped_y: outcome.mapped_y,
+    }))
+}
+
+#[utoipa::path(post, path = "/api/kernel/gyro/init", responses((status = 200, body = KernelOpStatusResponse), (status = 503, body = ApiErrorBody)))]
+pub async fn kernel_gyro_init(
+    State(state): State<AppState>,
+) -> Result<Json<KernelOpStatusResponse>, ApiError> {
+    let mut guard = ensure_kernel_open(&state, None).await?;
+    let session = guard
+        .as_mut()
+        .ok_or_else(|| ApiError::internal("KERNEL_STATE", "missing session"))?;
+    let status = session.driver.init_gyro().map_err(kernel_err)?;
+    session.gyro_initialized = status == 0;
+    Ok(Json(KernelOpStatusResponse {
+        op: RequestOp::GyroInit.name().to_string(),
+        status,
+    }))
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/kernel/gyro/report",
+    request_body = KernelGyroReportRequest,
+    responses((status = 200, body = KernelOpStatusResponse), (status = 400, body = ApiErrorBody), (status = 503, body = ApiErrorBody))
+)]
+pub async fn kernel_gyro_report(
+    State(state): State<AppState>,
+    Json(req): Json<KernelGyroReportRequest>,
+) -> Result<Json<KernelOpStatusResponse>, ApiError> {
+    let mut guard = ensure_kernel_open(&state, req.pid).await?;
+    let session = guard
+        .as_mut()
+        .ok_or_else(|| ApiError::internal("KERNEL_STATE", "missing session"))?;
+    if !session.gyro_initialized {
+        let init_status = session.driver.init_gyro().map_err(kernel_err)?;
+        if init_status < 0 {
+            return Err(ApiError::bad_request(
+                "KERNEL_GYRO_INIT",
+                format!("gyro_init failed with status {init_status}"),
+            ));
+        }
+        session.gyro_initialized = true;
+    }
+    let status = session
+        .driver
+        .report_gyro(req.x, req.y, req.z)
+        .map_err(kernel_err)?;
+    Ok(Json(KernelOpStatusResponse {
+        op: RequestOp::GyroReport.name().to_string(),
+        status,
+    }))
+}
+
+#[utoipa::path(post, path = "/api/kernel/gnss/init", responses((status = 200, body = KernelOpStatusResponse), (status = 503, body = ApiErrorBody)))]
+pub async fn kernel_gnss_init(
+    State(state): State<AppState>,
+) -> Result<Json<KernelOpStatusResponse>, ApiError> {
+    let mut guard = ensure_kernel_open(&state, None).await?;
+    let session = guard
+        .as_mut()
+        .ok_or_else(|| ApiError::internal("KERNEL_STATE", "missing session"))?;
+    let status = session.driver.init_gnss().map_err(kernel_err)?;
+    session.gnss_initialized = status == 0;
+    Ok(Json(KernelOpStatusResponse {
+        op: RequestOp::GnssInit.name().to_string(),
+        status,
+    }))
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/kernel/gnss/report",
+    request_body = KernelGnssReportRequest,
+    responses((status = 200, body = KernelOpStatusResponse), (status = 400, body = ApiErrorBody), (status = 503, body = ApiErrorBody))
+)]
+pub async fn kernel_gnss_report(
+    State(state): State<AppState>,
+    Json(req): Json<KernelGnssReportRequest>,
+) -> Result<Json<KernelOpStatusResponse>, ApiError> {
+    let mut guard = ensure_kernel_open(&state, req.pid).await?;
+    let session = guard
+        .as_mut()
+        .ok_or_else(|| ApiError::internal("KERNEL_STATE", "missing session"))?;
+    if !session.gnss_initialized {
+        let init_status = session.driver.init_gnss().map_err(kernel_err)?;
+        if init_status < 0 {
+            return Err(ApiError::bad_request(
+                "KERNEL_GNSS_INIT",
+                format!("gnss_init failed with status {init_status}"),
+            ));
+        }
+        session.gnss_initialized = true;
+    }
+    let status = session
+        .driver
+        .report_gnss(req.latitude_e7, req.longitude_e7)
+        .map_err(kernel_err)?;
+    Ok(Json(KernelOpStatusResponse {
+        op: RequestOp::GnssReport.name().to_string(),
+        status,
+    }))
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/kernel/bp/set",
+    request_body = KernelBpSetRequest,
+    responses((status = 200, body = KernelBpStatusResponse), (status = 400, body = ApiErrorBody), (status = 503, body = ApiErrorBody))
+)]
+pub async fn kernel_bp_set(
+    State(state): State<AppState>,
+    Json(req): Json<KernelBpSetRequest>,
+) -> Result<Json<KernelBpStatusResponse>, ApiError> {
+    let kind = bp_kind(&req.kind)?;
+    let mut points = Vec::with_capacity(req.points.len());
+    for p in &req.points {
+        let addr = parse_hex_u64(&p.hit_addr_hex)?;
+        points.push(BreakPointSpec::new(addr, p.bt, p.bl, p.bs));
+    }
+    let mut guard = ensure_kernel_open(&state, req.pid).await?;
+    let session = guard
+        .as_mut()
+        .ok_or_else(|| ApiError::internal("KERNEL_STATE", "missing session"))?;
+    let (op, status) = match kind {
+        "hwbp" => (
+            RequestOp::HwbpSet,
+            session.driver.set_hwbp(&points).map_err(kernel_err)?,
+        ),
+        "ptebp" => (
+            RequestOp::PtebpSet,
+            session.driver.set_ptebp(&points).map_err(kernel_err)?,
+        ),
+        _ => (
+            RequestOp::StepbpSet,
+            session.driver.set_stepbp(&points).map_err(kernel_err)?,
+        ),
+    };
+    Ok(Json(KernelBpStatusResponse {
+        op: op.name().to_string(),
+        kind: kind.to_string(),
+        status,
+        point_count: req.points.len(),
+    }))
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/kernel/bp/remove",
+    request_body = KernelBpRemoveRequest,
+    responses((status = 200, body = KernelBpStatusResponse), (status = 400, body = ApiErrorBody), (status = 503, body = ApiErrorBody))
+)]
+pub async fn kernel_bp_remove(
+    State(state): State<AppState>,
+    Json(req): Json<KernelBpRemoveRequest>,
+) -> Result<Json<KernelBpStatusResponse>, ApiError> {
+    let kind = bp_kind(&req.kind)?;
+    let mut guard = ensure_kernel_open(&state, None).await?;
+    let session = guard
+        .as_mut()
+        .ok_or_else(|| ApiError::internal("KERNEL_STATE", "missing session"))?;
+    let (op, status) = match kind {
+        "hwbp" => (
+            RequestOp::HwbpRemove,
+            session.driver.remove_hwbp().map_err(kernel_err)?,
+        ),
+        "ptebp" => (
+            RequestOp::PtebpRemove,
+            session.driver.remove_ptebp().map_err(kernel_err)?,
+        ),
+        _ => (
+            RequestOp::StepbpRemove,
+            session.driver.remove_stepbp().map_err(kernel_err)?,
+        ),
+    };
+    Ok(Json(KernelBpStatusResponse {
+        op: op.name().to_string(),
+        kind: kind.to_string(),
+        status,
+        point_count: 0,
+    }))
+}
+
+#[utoipa::path(post, path = "/api/kernel/bp/snapshot", responses((status = 200), (status = 503, body = ApiErrorBody)))]
+pub async fn kernel_bp_snapshot(
+    State(state): State<AppState>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let mut guard = ensure_kernel_open(&state, None).await?;
+    let session = guard
+        .as_mut()
+        .ok_or_else(|| ApiError::internal("KERNEL_STATE", "missing session"))?;
+    let snapshot = session.driver.breakpoint_snapshot();
+    serde_json::to_value(snapshot)
+        .map(Json)
+        .map_err(|e| ApiError::internal("SERIALIZE", e.to_string()))
+}
+
+async fn kernel_monitor(
+    state: &AppState,
+    req: KernelMonitorRequest,
+    kind: &str,
+    start: bool,
+) -> Result<Json<KernelMonitorResponse>, ApiError> {
+    let mut guard = ensure_kernel_open(state, None).await?;
+    let session = guard
+        .as_mut()
+        .ok_or_else(|| ApiError::internal("KERNEL_STATE", "missing session"))?;
+    let tgid = req.tgid.unwrap_or_else(|| session.driver.target_pid());
+    let res = match (kind, start) {
+        ("syscall", true) => session.driver.start_syscall_monitor(tgid),
+        ("syscall", false) => session.driver.stop_syscall_monitor(tgid),
+        ("cntvct", true) => session.driver.start_cntvct_monitor(tgid),
+        _ => session.driver.stop_cntvct_monitor(tgid),
+    }
+    .map_err(kernel_err)?;
+    Ok(Json(monitor_dto(res)))
+}
+
+#[utoipa::path(post, path = "/api/kernel/syscall/start", request_body = KernelMonitorRequest, responses((status = 200, body = KernelMonitorResponse), (status = 400, body = ApiErrorBody), (status = 503, body = ApiErrorBody)))]
+pub async fn kernel_syscall_start(
+    State(state): State<AppState>,
+    Json(req): Json<KernelMonitorRequest>,
+) -> Result<Json<KernelMonitorResponse>, ApiError> {
+    kernel_monitor(&state, req, "syscall", true).await
+}
+
+#[utoipa::path(post, path = "/api/kernel/syscall/stop", request_body = KernelMonitorRequest, responses((status = 200, body = KernelMonitorResponse), (status = 400, body = ApiErrorBody), (status = 503, body = ApiErrorBody)))]
+pub async fn kernel_syscall_stop(
+    State(state): State<AppState>,
+    Json(req): Json<KernelMonitorRequest>,
+) -> Result<Json<KernelMonitorResponse>, ApiError> {
+    kernel_monitor(&state, req, "syscall", false).await
+}
+
+#[utoipa::path(post, path = "/api/kernel/cntvct/start", request_body = KernelMonitorRequest, responses((status = 200, body = KernelMonitorResponse), (status = 400, body = ApiErrorBody), (status = 503, body = ApiErrorBody)))]
+pub async fn kernel_cntvct_start(
+    State(state): State<AppState>,
+    Json(req): Json<KernelMonitorRequest>,
+) -> Result<Json<KernelMonitorResponse>, ApiError> {
+    kernel_monitor(&state, req, "cntvct", true).await
+}
+
+#[utoipa::path(post, path = "/api/kernel/cntvct/stop", request_body = KernelMonitorRequest, responses((status = 200, body = KernelMonitorResponse), (status = 400, body = ApiErrorBody), (status = 503, body = ApiErrorBody)))]
+pub async fn kernel_cntvct_stop(
+    State(state): State<AppState>,
+    Json(req): Json<KernelMonitorRequest>,
+) -> Result<Json<KernelMonitorResponse>, ApiError> {
+    kernel_monitor(&state, req, "cntvct", false).await
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/kernel/env",
+    request_body = KernelEnvRequest,
+    responses((status = 200, body = KernelEnvResponse), (status = 400, body = ApiErrorBody), (status = 503, body = ApiErrorBody))
+)]
+pub async fn kernel_env_get(
+    State(state): State<AppState>,
+    Json(req): Json<KernelEnvRequest>,
+) -> Result<Json<KernelEnvResponse>, ApiError> {
+    let mut guard = ensure_kernel_open(&state, req.pid).await?;
+    let session = guard
+        .as_mut()
+        .ok_or_else(|| ApiError::internal("KERNEL_STATE", "missing session"))?;
+    let res = session
+        .driver
+        .get_env_params(&req.thread_name)
+        .map_err(kernel_err)?;
+    Ok(Json(KernelEnvResponse {
+        status: res.status,
+        thread_name: res.params.thread_name,
+        tpidr_el0_hex: format!("{:#x}", res.params.tpidr_el0),
+        pacga_lo_hex: format!("{:#x}", res.params.pacga_lo),
+        pacga_hi_hex: format!("{:#x}", res.params.pacga_hi),
+        tls_status: res.params.tls_status,
+        pacga_status: res.params.pacga_status,
+    }))
+}
+
+#[utoipa::path(post, path = "/api/kernel/null", responses((status = 200, body = KernelNullResponse), (status = 503, body = ApiErrorBody)))]
+pub async fn kernel_null(
+    State(state): State<AppState>,
+) -> Result<Json<KernelNullResponse>, ApiError> {
+    let mut guard = ensure_kernel_open(&state, None).await?;
+    let session = guard
+        .as_mut()
+        .ok_or_else(|| ApiError::internal("KERNEL_STATE", "missing session"))?;
+    session.driver.null_io().map_err(kernel_err)?;
+    Ok(Json(KernelNullResponse { ok: true }))
 }

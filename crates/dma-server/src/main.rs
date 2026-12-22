@@ -19,11 +19,20 @@ struct Args {
     /// Optional externalized bilingual i18n TOML path.
     #[arg(long, env = "DMA_I18N_PATH", default_value = "config/i18n.toml")]
     i18n_path: PathBuf,
+    /// Name the process leader `LS` at startup so `lsdriver.c` ConnectThread finds
+    /// this server when `/api/kernel/*` opens the shared mapping from a worker thread.
+    #[arg(long, env = "DMA_KERNEL_HANDSHAKE", default_value_t = false)]
+    kernel_handshake: bool,
 }
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse();
+    if args.kernel_handshake {
+        dma_kernel::set_current_thread_comm("LS")
+            .map_err(|e| format!("failed to set process comm to LS: {e}"))?;
+        eprintln!("kernel handshake enabled: process comm set to LS");
+    }
     if !args.bind.ip().is_loopback() {
         return Err("android-dma-server only binds to loopback addresses (127.0.0.1 / ::1)".into());
     }

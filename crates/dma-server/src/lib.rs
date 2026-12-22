@@ -5,6 +5,7 @@ pub mod routes;
 
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use dma_kernel::{KernelDriver, MmapBackend};
 use dma_scan::FuzzySession;
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
@@ -13,12 +14,33 @@ use tower_http::services::ServeDir;
 use utoipa::OpenApi;
 use utoipa_scalar::{Scalar, Servable};
 
+/// Persistent LSDriver shared-memory session owned by the server.
+pub struct KernelSession {
+    pub driver: KernelDriver<MmapBackend>,
+    pub touch_initialized: bool,
+    pub gyro_initialized: bool,
+    pub gnss_initialized: bool,
+}
+
+impl std::fmt::Debug for KernelSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("KernelSession")
+            .field("pid", &self.driver.target_pid())
+            .field("touch_initialized", &self.touch_initialized)
+            .field("gyro_initialized", &self.gyro_initialized)
+            .field("gnss_initialized", &self.gnss_initialized)
+            .finish()
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct AppState {
     pub i18n_path: Option<PathBuf>,
     pub fuzzy_session: Arc<RwLock<Option<FuzzySession>>>,
     /// Currently selected global target PID (`target.select` / `target.attach`).
     pub selected_pid: Arc<RwLock<Option<u32>>>,
+    /// Persistent kernel driver session; opened lazily by `/api/kernel/*`.
+    pub kernel: Arc<tokio::sync::Mutex<Option<KernelSession>>>,
 }
 
 #[derive(OpenApi)]
@@ -59,6 +81,28 @@ pub struct AppState {
         routes::script_check,
         routes::script_run,
         routes::time_hook_plan,
+        routes::kernel_open,
+        routes::kernel_status,
+        routes::kernel_close,
+        routes::kernel_info,
+        routes::kernel_mem_read,
+        routes::kernel_mem_write,
+        routes::kernel_read_string,
+        routes::kernel_touch_init,
+        routes::kernel_touch_event,
+        routes::kernel_gyro_init,
+        routes::kernel_gyro_report,
+        routes::kernel_gnss_init,
+        routes::kernel_gnss_report,
+        routes::kernel_bp_set,
+        routes::kernel_bp_remove,
+        routes::kernel_bp_snapshot,
+        routes::kernel_syscall_start,
+        routes::kernel_syscall_stop,
+        routes::kernel_cntvct_start,
+        routes::kernel_cntvct_stop,
+        routes::kernel_env_get,
+        routes::kernel_null,
     ),
     components(schemas(
         dto::ApiErrorBody,
@@ -111,6 +155,37 @@ pub struct AppState {
         dto::ScriptRunRequest,
         dto::TimeHookPlanRequest,
         dto::TimeHookPlanResponse,
+        dto::KernelOpenRequest,
+        dto::KernelOpenResponse,
+        dto::KernelStatusResponse,
+        dto::KernelClosedResponse,
+        dto::KernelSegmentDto,
+        dto::KernelModuleDto,
+        dto::KernelRangeDto,
+        dto::KernelInfoRequest,
+        dto::KernelInfoResponse,
+        dto::KernelMemReadRequest,
+        dto::KernelMemReadResponse,
+        dto::KernelMemWriteRequest,
+        dto::KernelMemWriteResponse,
+        dto::KernelReadStringRequest,
+        dto::KernelReadStringResponse,
+        dto::KernelTouchInitRequest,
+        dto::KernelTouchInitResponse,
+        dto::KernelTouchEventRequest,
+        dto::KernelTouchEventResponse,
+        dto::KernelGyroReportRequest,
+        dto::KernelGnssReportRequest,
+        dto::KernelOpStatusResponse,
+        dto::KernelBpPointDto,
+        dto::KernelBpSetRequest,
+        dto::KernelBpRemoveRequest,
+        dto::KernelBpStatusResponse,
+        dto::KernelMonitorRequest,
+        dto::KernelMonitorResponse,
+        dto::KernelEnvRequest,
+        dto::KernelEnvResponse,
+        dto::KernelNullResponse,
     ))
 )]
 pub struct ApiDoc;
@@ -158,6 +233,37 @@ pub fn build_router(state: AppState, static_dir: Option<PathBuf>) -> Router {
         .route("/api/script/check", post(routes::script_check))
         .route("/api/script/run", post(routes::script_run))
         .route("/api/time-hook/plan", post(routes::time_hook_plan))
+        .route("/api/kernel/open", post(routes::kernel_open))
+        .route("/api/kernel/status", get(routes::kernel_status))
+        .route("/api/kernel/close", post(routes::kernel_close))
+        .route("/api/kernel/info", post(routes::kernel_info))
+        .route("/api/kernel/mem/read", post(routes::kernel_mem_read))
+        .route("/api/kernel/mem/write", post(routes::kernel_mem_write))
+        .route("/api/kernel/read-string", post(routes::kernel_read_string))
+        .route("/api/kernel/touch/init", post(routes::kernel_touch_init))
+        .route("/api/kernel/touch/event", post(routes::kernel_touch_event))
+        .route("/api/kernel/gyro/init", post(routes::kernel_gyro_init))
+        .route("/api/kernel/gyro/report", post(routes::kernel_gyro_report))
+        .route("/api/kernel/gnss/init", post(routes::kernel_gnss_init))
+        .route("/api/kernel/gnss/report", post(routes::kernel_gnss_report))
+        .route("/api/kernel/bp/set", post(routes::kernel_bp_set))
+        .route("/api/kernel/bp/remove", post(routes::kernel_bp_remove))
+        .route("/api/kernel/bp/snapshot", post(routes::kernel_bp_snapshot))
+        .route(
+            "/api/kernel/syscall/start",
+            post(routes::kernel_syscall_start),
+        )
+        .route(
+            "/api/kernel/syscall/stop",
+            post(routes::kernel_syscall_stop),
+        )
+        .route(
+            "/api/kernel/cntvct/start",
+            post(routes::kernel_cntvct_start),
+        )
+        .route("/api/kernel/cntvct/stop", post(routes::kernel_cntvct_stop))
+        .route("/api/kernel/env", post(routes::kernel_env_get))
+        .route("/api/kernel/null", post(routes::kernel_null))
         .with_state(state)
         .layer(cors);
 
@@ -314,5 +420,69 @@ mod tests {
                 "missing OpenAPI path {path}"
             );
         }
+    }
+    #[tokio::test]
+    async fn exposes_kernel_openapi_paths_and_status_without_connecting() {
+        let app = build_router(AppState::default(), None);
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/openapi.json")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(res.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let spec: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        for path in [
+            "/api/kernel/open",
+            "/api/kernel/status",
+            "/api/kernel/close",
+            "/api/kernel/info",
+            "/api/kernel/mem/read",
+            "/api/kernel/mem/write",
+            "/api/kernel/read-string",
+            "/api/kernel/touch/init",
+            "/api/kernel/touch/event",
+            "/api/kernel/gyro/init",
+            "/api/kernel/gyro/report",
+            "/api/kernel/gnss/init",
+            "/api/kernel/gnss/report",
+            "/api/kernel/bp/set",
+            "/api/kernel/bp/remove",
+            "/api/kernel/bp/snapshot",
+            "/api/kernel/syscall/start",
+            "/api/kernel/syscall/stop",
+            "/api/kernel/cntvct/start",
+            "/api/kernel/cntvct/stop",
+            "/api/kernel/env",
+            "/api/kernel/null",
+        ] {
+            assert!(
+                spec["paths"].get(path).is_some(),
+                "missing OpenAPI path {path}"
+            );
+        }
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/kernel/status")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(res.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["open"], false);
     }
 }

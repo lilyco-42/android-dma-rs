@@ -17,6 +17,8 @@ pub enum ScriptError {
     Scan(#[from] dma_scan::ScanError),
     #[error("inject error: {0}")]
     Inject(#[from] dma_inject::InjectError),
+    #[error("kernel error: {0}")]
+    Kernel(#[from] dma_kernel::KernelError),
     #[error("validation error: {0}")]
     Validation(String),
     #[error("policy denied `{action}` (requires {required:?}, max allowed is {allowed:?})")]

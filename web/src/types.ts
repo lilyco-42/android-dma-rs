@@ -1,7 +1,7 @@
 export type LangPref = "system" | "zh" | "en";
 export type ResolvedLang = "zh" | "en";
 export type ThemePref = "system" | "light" | "dark";
-export type TabId = "overview" | "maps" | "scan" | "script";
+export type TabId = "overview" | "maps" | "scan" | "script" | "kernel";
 
 export interface HealthResponse {
   status: string;
@@ -172,3 +172,38 @@ export interface SignatureMatchesResponse {
 
 export type I18nDict = Record<string, string>;
 export type I18nBundle = Record<ResolvedLang, I18nDict>;
+
+export interface KernelRangeItem {
+  start_hex: string;
+  end_hex: string;
+}
+
+export interface KernelSegmentItem {
+  index: number;
+  prot: number;
+  start_hex: string;
+  end_hex: string;
+}
+
+export interface KernelModuleItem {
+  name: string;
+  segments: KernelSegmentItem[];
+}
+
+export interface KernelInfoResponse {
+  pid: number;
+  module_count: number;
+  region_count: number;
+  modules: KernelModuleItem[];
+  regions: KernelRangeItem[];
+  scan_regions: KernelRangeItem[];
+  scan_region_count: number;
+}
+
+export interface KernelStatusResponse {
+  open: boolean;
+  pid: number | null;
+  touch_initialized: boolean;
+  gyro_initialized: boolean;
+  gnss_initialized: boolean;
+}

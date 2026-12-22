@@ -71,6 +71,14 @@ android-dma-rs signature-scan <PID> --file Signature.txt                      # 
 android-dma-rs signature-match <PID> "A0h A1h ?? A3h" 0                       # T1: 内联特征码匹配
 android-dma-rs script-check examples/workflow.toml          # T0: 静态校验与定级
 android-dma-rs script-run examples/workflow.toml --allow-tier T1
+
+# LSDriver 内核模块（kernel/lsdriver + crates/dma-kernel）
+android-dma-rs kernel --pid <PID> --touch-slots 2 info             # T0: vmem_info + scan regions
+android-dma-rs kernel --pid <PID> read 0x70000000 64               # T0: 内核态分块读
+android-dma-rs kernel --pid <PID> write 0x70000000 "00 00 00 00"   # T2: 内核态写
+android-dma-rs kernel --touch-slots 2 --init-gyro --init-gnss --pid <PID> info
+android-dma-rs kernel --pid <PID> hwbp-set --point 0x70001234:4:4:2  # T3: 执行断点
+android-dma-rs kernel --pid <PID> env-get main                      # T3: tpidr_el0 + PACGA
 ```
 
 ## Workspace 架构与成熟 Rust 生态
@@ -80,6 +88,7 @@ android-dma-rs script-run examples/workflow.toml --allow-tier T1
 - `crates/dma-scan`: 精确/AOB（`memchr`、`rayon`、`byteorder`）、有状态模糊扫描（含撤销）、XOR（已知/相邻槽位/差分未知键）、加密关联/仿射/成对校验扫描、多级指针链扫描与重启复验。
 - `crates/dma-inject`: 本地 Rust `cdylib` 装载（`libloading`）、远程 `dlopen` 规划与 `ptrace` 注入（`nix`）、单调时间缩放与 AArch64 跳转跳板编码。
 - `crates/dma-time-shim`: 独立无锁 `LD_PRELOAD` 动态库（`libdma_time_shim.so`），直接调用内核 `SYS_clock_gettime` / `SYS_gettimeofday` / `SYS_nanosleep`，避免 Android bionic 早期初始化递归。
+- `crates/dma-kernel`: LSDriver 共享内存协议客户端（`#[repr(C)]` 精确复刻 `io_struct.h`、23 个 opcode、volatile/fence 握手、分块内存 I/O、触摸/传感器/断点/监控/env 全部 wrapper、mock 后端与布局测试）。
 - `crates/dma-script`: 声明式 TOML 工作流引擎（`toml`、`serde`、`hex`）与 T0–T3 权限/Capabilities 门控（`caps`、`nix`）。
 - `crates/dma-server`: 无头回环 OpenAPI 3.1 REST 服务（`axum`、`utoipa`、`utoipa-scalar`、`tower-http`），托管 `web/`（`@lyco-team/lilyco-ui` + Clarity `CommandPalette`）。
 - `android-app/`: 零 Gradle `lilyco-webview` Android ARM64 APK 构建链路。
@@ -88,13 +97,15 @@ android-dma-rs script-run examples/workflow.toml --allow-tier T1
 
 | 平台 / 产物 | 测试状态 | 说明 |
 |---|---|---|
-| Linux `x86_64` (CLI / Server / Web) | **已实测** | 39 项单测通过（1 项 ignored）、Clippy 0 警告、Web `tsc + vite build` 通过；Chromium 320/390/768/1440px 明暗双语零溢出、Fuzzy/ELF/Scalar 实测 |
+| Linux `x86_64` (CLI / Server / Web) | **已实测** | 53 项单测通过（1 项 ignored；含 `dma-kernel` 布局与 mock 协议 13 项）、Clippy 0 警告、Web `tsc + vite build` 通过；Chromium 320/390/768/1440px 明暗双语零溢出、Fuzzy/ELF/Scalar 实测 |
 | Android 16 `aarch64` (ReferenceDevice 无线 ADB) | **已实测** | `policy`/`list`/`probe`/`maps`/`elf`/`scan-i32`/`LD_PRELOAD libdma_time_shim.so`/`android-dma-server` + APK 安装启动全通过 |
 | Windows / macOS / iOS / HarmonyOS | **未实测** | 依赖 Linux `/proc` 与 `dma-heap`，暂不面向非 Linux/Android 宿主 |
 
 ## 文档与许可
 
 - [`docs/parity-linux-android-arm64.md`](docs/parity-linux-android-arm64.md) — 与 Linux-android-arm64 的功能对齐矩阵及内核专属能力说明
+- [`docs/kernel-mode-parity.md`](docs/kernel-mode-parity.md) — 内核态（`kernel/lsdriver` + `crates/dma-kernel` + CLI/REST/脚本/Web）实现矩阵
+- [`kernel/lsdriver/README.md`](kernel/lsdriver/README.md) — LSDriver 模块结构、5.4 兼容移植、构建与设备加载说明
 - [`docs/research.md`](docs/research.md) — Build-vs-buy 调研
 - [`docs/crate-ecosystem.md`](docs/crate-ecosystem.md) & [`docs/process-memory-crates.md`](docs/process-memory-crates.md) — crates.io 生态核验记录
 - License: `MIT OR Apache-2.0`（`vendor/dma-heap` 保留原 MIT 许可）。

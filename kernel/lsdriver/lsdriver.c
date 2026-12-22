@@ -1,0 +1,638 @@
+
+#include <linux/module.h>
+#include <linux/kernel.h>
+#include <linux/sched.h>
+#include <linux/sched/task_stack.h>
+#include <uapi/linux/sched/types.h>
+#include <linux/kthread.h>
+#include <linux/delay.h>
+#include <linux/mm.h>
+#include <linux/pagemap.h>
+#include <linux/slab.h>
+#include <linux/vmalloc.h>
+#include <linux/list.h>
+#include <linux/kobject.h>
+#include <linux/kallsyms.h>
+
+#include "compat_54.h"
+#include "io_struct.h"
+#include "export_fun.h"
+#include "inline_hook_frame.h"
+#include "lsdriver_log.h"
+#include "hide_task.h"
+#include "hide_kgsl.h"
+#include "arm64_syscall_monitor.h"
+#include "arm64_cntvct_monitor.h"
+#include "arm64_env.h"
+
+#include "virtual_input.h"
+#include "virtual_gyro.h"
+#include "virtual_gnss.h"
+#include "virtual_memory_rw.h"
+#include "virtual_memory_enum.h"
+#include "break_point.h"
+
+static struct request_obj *req = NULL;
+
+/*
+volatile 是对象级约束，这三个指针的每次读写都按易变访问处理，适合在线程循环中持续轮询生命周期状态。
+READ_ONCE/WRITE_ONCE 是访问级约束，只约束指定位置的一次标量访问，适合读取共享字段快照且不影响其它受锁访问的优化。
+两者都不提供 CPU 内存屏障、跨 CPU 顺序或复合操作原子性；需要同步时仍应使用 smp_*、atomic_* 或锁。
+*/
+struct task_struct *volatile connect_thread_task = 0;
+struct task_struct *volatile dispatch_thread_task = 0;
+struct task_struct *volatile ls_process_task = 0;
+
+static int DispatchThreadFunction(void *data)
+{
+    // 自旋计数器：用来记录我们空转了多久
+    int spin_count = 0;
+    // 编译器屏障，这里读写任意内存，前后的内存访问不能跨过这个点重排，不能之前从内存读到的值在屏障之后假设仍然寄存器值有效
+    asm volatile("" ::: "memory");
+    while (dispatch_thread_task)
+    {
+        asm volatile("" ::: "memory");
+        if (ls_process_task)
+        {
+            asm volatile("" ::: "memory");
+            if (req->kernel) // 确实有任务
+            {
+                // 有活干，重置计数器
+                spin_count = 0;
+
+                asm volatile("" ::: "memory");
+                req->kernel = false; // 清除请求标志
+
+                asm volatile("" ::: "memory");
+                switch (req->op) // 派发
+                {
+                case request_op_none:
+                    break;
+                case request_op_vmem_read:
+                case request_op_vmem_write:
+                    req->status = virtual_memory_rw(req->op, req->tgid, req->vmemrw_info.rw_addr, &req->vmemrw_info.user_buffer, req->vmemrw_info.size);
+                    break;
+                case request_op_vmem_info:
+                    req->status = virtual_memory_enum(req->tgid, &req->vmem_info);
+                    break;
+                case request_op_touch_init:
+                    req->status = v_touch_init(req->vinput_info.request_virtual_slots, &req->vinput_info.POSITION_X, &req->vinput_info.POSITION_Y);
+                    break;
+                case request_op_touch_down:
+                case request_op_touch_move:
+                case request_op_touch_up:
+                    v_touch_event(req->op, req->vinput_info.slot, req->vinput_info.x, req->vinput_info.y);
+                    break;
+                case request_op_gyro_init:
+                    req->status = v_gyro_init();
+                    break;
+                case request_op_gyro_report:
+                    req->status = v_gyro_report(req->vgyro_info.gyro_x_mrad_s, req->vgyro_info.gyro_y_mrad_s, req->vgyro_info.gyro_z_mrad_s);
+                    break;
+                case request_op_gnss_init:
+                    req->status = v_gnss_init();
+                    break;
+                case request_op_gnss_report:
+                    req->status = v_gnss_report(req->vgnss_info.latitude_e7, req->vgnss_info.longitude_e7);
+                    break;
+                case request_op_hwbp_set:
+                    req->status = set_process_hwbp(&req->bp_info);
+                    break;
+                case request_op_hwbp_remove:
+                    remove_process_hwbp();
+                    break;
+                case request_op_ptebp_set:
+                    req->status = set_process_ptebp(&req->bp_info);
+                    break;
+                case request_op_ptebp_remove:
+                    remove_process_ptebp();
+                    break;
+                case request_op_stepbp_set:
+                    req->status = set_process_stepbp(&req->bp_info);
+                    break;
+                case request_op_stepbp_remove:
+                    remove_process_stepbp();
+                    break;
+                case request_op_syscall_monitor_set:
+                    req->status = syscall_monitor_install(req->tgid);
+                    break;
+                case request_op_syscall_monitor_remove:
+                    syscall_monitor_remove(req->tgid);
+                    break;
+                case request_op_cntvct_monitor_set:
+                    req->status = cntvct_monitor_install(req->tgid);
+                    break;
+                case request_op_cntvct_monitor_remove:
+                    cntvct_monitor_remove(req->tgid);
+                    break;
+                case request_op_env_get_params:
+                    req->status = get_env_params(req->tgid, req->env_info.thread_name, &req->env_info.tpidr_el0, &req->env_info.pacga_lo, &req->env_info.pacga_hi, &req->env_info.tls_status, &req->env_info.pacga_status);
+                    break;
+                case request_op_kernel_exit:
+                    hide_task_remove(connect_thread_task->pid);
+                    hide_task_remove(dispatch_thread_task->pid);
+                    connect_thread_task = NULL; // 标记连接线程退出
+                    asm volatile("" ::: "memory");
+                    dispatch_thread_task = NULL; // 标记调度线程退出
+                    break;
+                default:
+                    break;
+                }
+                asm volatile("" ::: "memory");
+                req->user = true; // 通知用户层完成
+            }
+            else
+            {
+                // 暂时没活干
+
+                // 策略：前 5000 次循环死等（极速响应），超过后才睡觉
+                if (spin_count < 5000)
+                {
+                    spin_count++;
+                    cpu_relax(); // 告诉 CPU 我在忙等，降低功耗
+                }
+                else
+                {
+                    // 既不占 CPU，也能快速醒来
+                    usleep_range(50, 100);
+
+                    // 这里不要重置 spin_count，
+                    // 保持睡眠状态直到下一个任务到来，做到了有任务超高性能响应，没任务超低消耗;
+                }
+            }
+        }
+        else
+        {
+            // 还没连接到进程，深睡眠
+            msleep(2000);
+        }
+    }
+    return 0;
+}
+
+static int ConnectThreadFunction(void *data)
+{
+    struct task_struct *task;
+    struct mm_struct *mm = NULL;
+    struct page **pages = NULL;
+    int num_pages;
+    int ret;
+
+    // 和内核线程在运行
+    asm volatile("" ::: "memory");
+    while (connect_thread_task)
+    {
+
+        // 遍历系统中所有进程,//这里不加RCU锁，不然会导致6.6以上超时
+        for_each_process(task)
+        {
+            if (__builtin_strcmp(task->comm, "LS") != 0) continue;
+
+            // 这次的task是旧task跳过
+            if (task == ls_process_task) continue;
+            // 这次的task启动时间小于旧task跳过
+            if (ls_process_task && task->start_time <= ls_process_task->start_time) continue;
+
+            // 获取进程的内存描述符
+            mm = get_task_mm(task);
+            if (!mm) continue;
+
+            // 计算页数
+            num_pages = (sizeof(struct request_obj) + PAGE_SIZE - 1) / PAGE_SIZE;
+
+            // 分配页指针数组
+            pages = kmalloc_array(num_pages, sizeof(struct page *), GFP_KERNEL);
+            if (!pages)
+            {
+                ls_log_tag("core", "kmalloc_array 失败\n");
+                goto out_put_mm;
+            }
+
+            // 远程获取用户空间地址对应的物理页（将用户地址映射到内核）
+            mmap_read_lock(mm);
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0) // 内核 6.12
+            ret = get_user_pages_remote(mm, 0x2025827000, num_pages, FOLL_WRITE, pages, NULL);
+#elif LINUX_VERSION_CODE >= KERNEL_VERSION(6, 5, 0)  // 内核 6.5 到 6.12
+            ret = get_user_pages_remote(mm, 0x2025827000, num_pages, FOLL_WRITE, pages, NULL);
+#elif LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 0)  // 内核 6.1 到 6.5
+            ret = get_user_pages_remote(mm, 0x2025827000, num_pages, FOLL_WRITE, pages, NULL, NULL);
+#elif LINUX_VERSION_CODE >= KERNEL_VERSION(5, 15, 0) // 内核 5.15 到 6.1
+            ret = get_user_pages_remote(mm, 0x2025827000, num_pages, FOLL_WRITE, pages, NULL, NULL);
+#elif LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0) // 内核 5.10 到 5.15
+            ret = get_user_pages_remote(mm, 0x2025827000, num_pages, FOLL_WRITE, pages, NULL, NULL);
+#else // 5.4 - 5.9
+            ret = LSDRIVER_GUP_REMOTE_5_4(mm, 0x2025827000, num_pages, pages);
+#endif
+            mmap_read_unlock(mm);
+
+            if (ret < num_pages)
+            {
+                ls_log_tag("core", "get_user_pages_remote 失败, ret=%d\n", ret);
+                goto out_put_pages;
+            }
+
+            // 映射到内核虚拟地址
+            req = vmap(pages, num_pages, VM_MAP, PAGE_KERNEL);
+            if (!req)
+            {
+                ls_log_tag("core", "vmap 失败\n");
+                goto out_put_pages;
+            }
+            if (ls_process_task) send_sig(SIGKILL, ls_process_task, 0); // 杀死旧的task
+
+            // 成功 get_user_pages_remote 持有页面引用，只需释放 mm
+            ls_process_task = task; // 保存用户进程指针
+            asm volatile("" ::: "memory");
+            req->user = true;              // 通知用户层已连接
+            hide_task_install(task->tgid); // 隐藏进程
+            hide_kgsl_install(task->tgid); // 隐藏高通GPU节点
+            kfree(pages);
+            pages = NULL;
+            mmput(mm);
+            mm = NULL;
+            break; // 找到目标进程，退出遍历
+
+        out_put_pages:
+            release_gup_pages(pages, ret);
+            kfree(pages);
+            pages = NULL;
+
+        out_put_mm:
+            mmput(mm);
+            mm = NULL;
+        }
+
+        msleep(2000);
+    }
+
+    return 0;
+}
+
+static const char *exit_watch_process_name(const char *comm)
+{
+    static const char *const process_names[] = {
+        "com.tencent.tmgp.dfm", "com.tencent.tmgp.sgame", "com.pi.czrxdfirst", "com.bwxrk.yqmy.gz", "me.hd.ggtutorial",
+    };
+
+    for (int i = 0; i < ARRAY_SIZE(process_names); i++)
+    {
+        size_t length = __builtin_strlen(process_names[i]);
+        const char *suffix = length >= TASK_COMM_LEN ? process_names[i] + length - (TASK_COMM_LEN - 1) : process_names[i];
+
+        if (__builtin_strcmp(comm, suffix) == 0 || __builtin_strncmp(comm, process_names[i], TASK_COMM_LEN - 1) == 0) return process_names[i];
+    }
+
+    return NULL;
+}
+
+static const char *exit_signal_name(unsigned int signal)
+{
+    switch (signal)
+    {
+    case SIGILL:
+        return "SIGILL";
+    case SIGTRAP:
+        return "SIGTRAP";
+    case SIGABRT:
+        return "SIGABRT";
+    case SIGBUS:
+        return "SIGBUS";
+    case SIGFPE:
+        return "SIGFPE";
+    case SIGKILL:
+        return "SIGKILL";
+    case SIGSEGV:
+        return "SIGSEGV";
+    case SIGSYS:
+        return "SIGSYS";
+    case SIGTERM:
+        return "SIGTERM";
+    default:
+        return "UNKNOWN";
+    }
+}
+
+static const char *exit_fault_code_name(unsigned int signal, int code)
+{
+    if (signal == SIGSEGV)
+    {
+        if (code == SEGV_MAPERR) return "SEGV_MAPERR";
+        if (code == SEGV_ACCERR) return "SEGV_ACCERR";
+    }
+    else if (signal == SIGBUS)
+    {
+        if (code == BUS_ADRALN) return "BUS_ADRALN";
+        if (code == BUS_ADRERR) return "BUS_ADRERR";
+        if (code == BUS_OBJERR) return "BUS_OBJERR";
+    }
+    else if (signal == SIGILL)
+    {
+        if (code == ILL_ILLOPC) return "ILL_ILLOPC";
+        if (code == ILL_ILLOPN) return "ILL_ILLOPN";
+        if (code == ILL_ILLADR) return "ILL_ILLADR";
+        if (code == ILL_PRVOPC) return "ILL_PRVOPC";
+    }
+    else if (signal == SIGFPE)
+    {
+        if (code == FPE_INTDIV) return "FPE_INTDIV";
+        if (code == FPE_INTOVF) return "FPE_INTOVF";
+        if (code == FPE_FLTINV) return "FPE_FLTINV";
+    }
+    else if (signal == SIGTRAP)
+    {
+        if (code == TRAP_BRKPT) return "TRAP_BRKPT";
+        if (code == TRAP_TRACE) return "TRAP_TRACE";
+    }
+
+    return "UNKNOWN";
+}
+
+#define EXIT_KERNEL_CHAIN_DEPTH 8
+
+struct exit_kernel_frame_record
+{
+    unsigned long previous_fp;
+    unsigned long return_address;
+};
+
+static inline unsigned long exit_strip_kernel_pac(unsigned long address)
+{
+#ifdef CONFIG_ARM64_PTR_AUTH_KERNEL
+    register unsigned long stripped_address asm("x30") = address;
+
+    asm("hint #7" : "+r"(stripped_address));
+    return stripped_address;
+#else
+    return address;
+#endif
+}
+
+static void log_exit_kernel_chain(const char *tag, const struct pt_regs *regs)
+{
+    unsigned long stack_low = (unsigned long)task_stack_page(current);
+    unsigned long stack_high = stack_low + THREAD_SIZE;
+    unsigned long frame_pointer = regs->regs[29];
+    unsigned long address = exit_strip_kernel_pac(regs->regs[30]);
+    unsigned int depth = 0;
+
+    if (address) ls_log_always_tag(tag, "frame=%02u address=%pS\n", depth++, (void *)address);
+
+    while (depth < EXIT_KERNEL_CHAIN_DEPTH)
+    {
+        const struct exit_kernel_frame_record *frame;
+        unsigned long previous_fp;
+
+        if ((frame_pointer & 0xf) || frame_pointer < stack_low || frame_pointer > stack_high - sizeof(*frame)) break;
+
+        frame = (const struct exit_kernel_frame_record *)frame_pointer;
+        previous_fp = READ_ONCE(frame->previous_fp);
+        address = exit_strip_kernel_pac(READ_ONCE(frame->return_address));
+        if (address) ls_log_always_tag(tag, "frame=%02u address=%pS\n", depth++, (void *)address);
+
+        if (previous_fp <= frame_pointer) break;
+        frame_pointer = previous_fp;
+    }
+}
+
+static int arm64_force_sig_fault_hook_work(struct pt_regs *regs)
+{
+    struct task_struct *task = current;
+    char process_comm[TASK_COMM_LEN];
+
+    get_task_comm(process_comm, task->group_leader);
+    const char *process_name = exit_watch_process_name(process_comm);
+    if (!process_name) return 0;
+
+    struct pt_regs *user_regs = task_pt_regs(task);
+    const char *source = (const char *)(uintptr_t)regs->regs[3];
+    unsigned int signal = (unsigned int)regs->regs[0];
+    int code = (int)regs->regs[1];
+    ls_log_always_tag("fault", "process=%s thread=%s tgid=%d tid=%d signal=%s(%u) si_code=%s(%d) addr=0x%lx esr=0x%lx source=%s pc=0x%llx lr=0x%llx sp=0x%llx\n", process_name, task->comm, task->tgid, task->pid, exit_signal_name(signal), signal, exit_fault_code_name(signal, code), code, (unsigned long)regs->regs[2], task->thread.fault_code, source ? source : "<none>", (unsigned long long)user_regs->pc, (unsigned long long)user_regs->regs[30], (unsigned long long)user_regs->sp);
+    log_exit_kernel_chain("fault", regs);
+    return 0;
+}
+
+static void log_watched_process_exit(struct task_struct *task, const char *process_name, const struct pt_regs *regs)
+{
+    unsigned long code = regs->regs[0];
+    unsigned int signal = code & 0x7f;
+
+    if (signal)
+    {
+        ls_log_always_tag("exit", "process=%s pid=%d signal=%s(%u) core_dump=%u\n", process_name, task->pid, exit_signal_name(signal), signal, !!(code & 0x80));
+        log_exit_kernel_chain("exit", regs);
+    }
+    else
+    {
+        ls_log_always_tag("exit", "process=%s pid=%d status=%u\n", process_name, task->pid, (unsigned int)((code >> 8) & 0xff));
+    }
+}
+
+// do_exit 执行前的 inline hook 工作函数，返回 0 表示继续执行 do_exit
+static int do_exit_hook_work(struct pt_regs *regs)
+{
+    // 调用 do_exit 的进程就是当前正在运行并准备死去的进程 (current)
+    struct task_struct *task = current;
+    char process_comm[TASK_COMM_LEN];
+
+    // 只监听主线程的退出
+    if (!thread_group_leader(task)) return 0;
+
+    get_task_comm(process_comm, task);
+    const char *process_name = exit_watch_process_name(process_comm);
+    if (process_name) log_watched_process_exit(task, process_name, regs);
+
+    // 任意被监控目标退出时移除其 TGID，防止 PID 槽位和 do_el0_svc hook 残留。
+    syscall_monitor_remove(task->tgid);
+    cntvct_monitor_remove(task->tgid);
+
+    // 仅匹配用户态通过 PR_SET_NAME 设置的精确进程名。
+    if (__builtin_strcmp(task->comm, "LS") == 0)
+    {
+        ls_log_tag("core", "【进程监听】检测到 LS 进程即将退出！PID: %d, 进程名(comm): %s\n", task->pid, task->comm);
+
+        // 相应处理
+
+        hide_task_remove(task->tgid); // 只取消当前用户进程的隐藏，不影响隐藏的内核线程
+        hide_kgsl_remove(task->tgid); // 取消当前用户进程的高通GPU节点隐藏
+        v_touch_destroy();            // 清理触摸
+        v_gnss_destroy();             // 清理定位
+        v_gyro_destroy();             // 清理陀螺仪
+        remove_process_hwbp();        // 清理硬件断点
+        remove_process_ptebp();       // 清理 PTEBP
+        remove_process_stepbp();      // 清理单步断点
+        syscall_monitor_remove_all(); // 清理全部系统调用监控目标
+        cntvct_monitor_remove(0);     // 清理 CNTVCT_EL0 读取监控
+        ls_process_task = NULL;       // 标记用户进程已断开
+        if (!connect_thread_task && !dispatch_thread_task)
+        {
+            inline_hook_remove_all(); // 内核退出才清理所有hook
+        }
+    }
+    return 0;
+}
+static int do_exit_init(void)
+{
+    static struct hook_entry exit_hooks[] = {
+        HOOK_ENTRY("arm64_force_sig_fault", arm64_force_sig_fault_hook_work),
+        HOOK_ENTRY("do_exit", do_exit_hook_work),
+    };
+
+    int ret = inline_hook_install(exit_hooks);
+    if (ret < 0)
+    {
+        ls_log_tag("core", "安装进程异常/退出 inline hook 失败，错误码: %d\n", ret);
+        return ret;
+    }
+
+    return 0;
+}
+
+// 隐藏内核模块
+static void hide_myself(void)
+{
+    // 内核模块结构体
+    struct module_use *use, *tmp;
+    // 小于内核 6.12才能隐藏vmap_area_list和_vmap_area_root，高版本移除了这个数据结构，由https://github.com/wenyounb，发现
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 12, 0)
+    struct vmap_area *va, *vtmp;
+    struct list_head *_vmap_area_list;
+    struct rb_root *_vmap_area_root;
+
+    _vmap_area_list = (struct list_head *)generic_kallsyms_lookup_name("vmap_area_list");
+    _vmap_area_root = (struct rb_root *)generic_kallsyms_lookup_name("vmap_area_root");
+
+    // 摘除vmalloc调用关系链，/proc/vmallocinfo中不可见
+    list_for_each_entry_safe(va, vtmp, _vmap_area_list, list)
+    {
+        if ((uint64_t)THIS_MODULE > va->va_start && (uint64_t)THIS_MODULE < va->va_end)
+        {
+            list_del(&va->list);
+            // rbtree中摘除，无法通过rbtree找到
+            rb_erase(&va->rb_node, _vmap_area_root);
+        }
+    }
+
+#endif
+
+    // 摘除链表，/proc/modules 中不可见。
+    list_del_init(&THIS_MODULE->list);
+    // 摘除kobj，/sys/modules/中不可见。
+    kobject_del(&THIS_MODULE->mkobj.kobj);
+    // 摘除依赖关系，本例中nf_conntrack的holder中不可见。
+    list_for_each_entry_safe(use, tmp, &THIS_MODULE->target_list, target_list)
+    {
+        list_del(&use->source_list);
+        list_del(&use->target_list);
+        sysfs_remove_link(use->target->holders_dir, THIS_MODULE->name);
+        kfree(use);
+    }
+}
+
+static int __init lsdriver_init(void)
+{
+    //*(volatile int *)0 = 0;
+
+    // print_el2_status(); // 输出Hypervisor相关信息
+
+    bypass_cfi(); // 先尝试绕过 5系的cfi
+
+    hide_myself(); // 隐藏内核模块本身
+
+    allocate_physical_page_info(); // pte读写需要，线性读写不需要 // 初始化物理页地址和页表项
+
+    connect_thread_task = kthread_run(ConnectThreadFunction, NULL, "ext4-rsv-conver");
+    if (IS_ERR(connect_thread_task))
+    {
+        ls_log_tag("core", "创建连接线程失败\n");
+        return PTR_ERR(connect_thread_task);
+    }
+
+    dispatch_thread_task = kthread_run(DispatchThreadFunction, NULL, "ext4-rsv-conver");
+    if (IS_ERR(dispatch_thread_task))
+    {
+        ls_log_tag("core", "创建调度线程失败\n");
+        return PTR_ERR(dispatch_thread_task);
+    }
+
+    // 注册用户进程退出回调
+    do_exit_init();
+
+    // 隐藏内核线程
+    hide_task_install(connect_thread_task->pid);  // 隐藏task,线程
+    hide_task_install(dispatch_thread_task->pid); // 隐藏task,线程
+
+    return 0;
+}
+static void __exit lsdriver_exit(void)
+{
+    // 模块已隐藏，此函数不会被调用
+}
+
+module_init(lsdriver_init);
+module_exit(lsdriver_exit);
+
+MODULE_LICENSE("GPL");
+MODULE_AUTHOR("Liao");
+
+/*
+闲聊
+统一物理寻址空间(Unified Physical Address Space)
+	CPU 有一个巨大的物理地址寻址空间 (比如寻址40 位长度的空间)
+	CPU 会把这些物理地址划分成不同的区域，分配给不同的硬件：
+	典型的就是骁龙ARM SoC 的物理内存
+		0x00000000 ~ 0x07FFFFFF	Boot ROM / 内部SRAM	      固件代码,芯片内部的启动代码
+		0x08000000 ~ 0x1FFFFFFF	外设寄存器 (MMIO 区)	   外设硬件寄存器地址
+		0x20000000 ~ 0x7FFFFFFF	保留区 / PCI-E 映射	       其他用途
+		0x80000000 ~ 0xFFFFFFFF 主 DRAM (运行内存/内存条)  运行时数据存放地址
+	在现代mmu开启的情况下cpu只能寻址虚拟地址
+		比如一个usb设备物理地址是a600000
+		需要用ioremap(0xa600000,4096);来映射物理地址到虚拟地址，
+		然后 CPU 读写虚拟地址时被mmu拦截，由mmu转为物理地址
+		然后由 CPU 的总线接口单元(Bus Interface Unit)把这个物理地址，连同你要写的数据，打包放到 AXI 总线（或其升级版如 CHI 等片上互联总线）上。
+		然后由 AXI 总线内部的地址解码器转为电信号，把这个电信号送到 USB 控制器的寄存器物理引脚上
+		最后寄存器写入会触发芯片内部的数字逻辑电路完成硬件工作
+
+		这就是通过读写虚拟地址来控制设备
+
+内核子系统
+		VFS 子系统
+		   常见挂载目录
+		   /proc    进程信息,内核状态,能查看部分设备/总线信息是历史遗留接口，现在标准是/sys
+		   /sys     设备模型,驱动,总线,类,是设备对象信息
+		   /dev     设备节点,用户程序读写操作设备的设备节点
+		   /run     运行时状态文件
+		   /dev/pts 伪终端设备
+		input 子系统
+			cat /proc/bus/input/devices   查看输入设备
+			ls /dev/input/                查看设备节点
+			ls /sys/class/input/
+		perf 子系统
+			我这里不使用，最常用于硬件断点
+		usb 子系统
+			ls /sys/class/udc/            查看最底层USB设备控制器
+			   output: a600000.dwc3
+					   a600000:           焊死在USB 控制器寄存器的物理地址。CPU 通过向这个地址读写数据，来控制 USB 接口的收发。
+					   dwc3:			  全称是 DesignWare Cores USB 3.0。这是半导体巨头 Synopsys（新思科技）设计的 USB 控制器 IP 核心。几乎所有现代的高通骁龙芯片内部，都集成了这个 dwc3 硬件模块来管理底层的 Type-C 接口。
+			getprop | grep sys.usb.config 查看上层的Android配置的usb模式
+		gnss 子系统
+死机:
+	Oops：
+	内核检测到异常并打印现场信息（寄存器、调用栈、错误原因等），
+	默认情况下会尝试终止相关任务并继续运行系统。
+
+	Panic：
+	内核认为系统已无法安全继续运行，
+	进入停机、死循环或重启流程，
+	通常会输出更完整的崩溃信息。
+
+	很多错误（如空指针解引用、非法内存访问、BUG_ON触发等）
+	会先产生 Oops；
+	如果 panic_on_oops=1，或者错误严重到必须终止系统，
+	则会进一步升级为 Kernel Panic。
+
+	内核死机日志是有的，常规的标准路径/sys/fs/pstore没有，不同的厂商有不同的转储路径
+	adb shell su -c 'getprop | grep -iE "boot.reason|bootreason|panic|ramdump|pstore|reboot"'
+	这个命令即可看到厂商的ramdump是启用的
+
+*/

@@ -7,6 +7,7 @@ members = [
     "crates/dma-time-shim",
     "crates/dma-script",
     "crates/dma-server",
+    "crates/dma-kernel",
 ]
 resolver = "2"
 
@@ -34,7 +35,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 thiserror = "2"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "sync"] }
 toml = { version = "1", default-features = false, features = ["std", "serde", "parse"] }
 tower-http = { version = "0.6", features = ["cors", "fs"] }
 utoipa = { version = "5", features = ["axum_extras"] }
@@ -45,6 +46,7 @@ dma-proc = { path = "crates/dma-proc" }
 dma-scan = { path = "crates/dma-scan" }
 dma-inject = { path = "crates/dma-inject" }
 dma-script = { path = "crates/dma-script" }
+dma-kernel = { path = "crates/dma-kernel" }
 
 [package]
 name = "android-dma-rs"
@@ -65,6 +67,7 @@ dma-proc.workspace = true
 dma-scan.workspace = true
 dma-inject.workspace = true
 dma-script.workspace = true
+dma-kernel.workspace = true
 hex.workspace = true
 serde.workspace = true
 serde_json.workspace = true

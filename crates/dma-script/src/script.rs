@@ -3,6 +3,7 @@
 use crate::policy::{SecurityPolicy, SecurityTier};
 use crate::ScriptError;
 use dma_inject::{encode_aarch64_abs_jump, PtraceInjector, TimeScaleController};
+use dma_kernel::{BreakPointSpec, KernelDriver, KernelOptions, MmapBackend};
 use dma_proc::{
     collect_scan_regions,
     elf::{resolve_symbol_in_file, ElfLayout},
@@ -127,6 +128,86 @@ pub enum StepAction {
         scale: f64,
         target_hook_va: u64,
     },
+    // ---- LSDriver kernel-mode actions (crates/dma-kernel, kernel/lsdriver) ----
+    KernelInfo,
+    KernelMemRead {
+        addr: u64,
+        len: usize,
+    },
+    KernelMemWrite {
+        addr: u64,
+        hex_bytes: String,
+    },
+    KernelReadString {
+        addr: u64,
+        #[serde(default = "default_read_string_len")]
+        max_len: usize,
+    },
+    KernelTouchInit {
+        slots: i32,
+    },
+    KernelTouchDown {
+        slot: i32,
+        x: i32,
+        y: i32,
+        screen_w: i32,
+        screen_h: i32,
+    },
+    KernelTouchMove {
+        slot: i32,
+        x: i32,
+        y: i32,
+        screen_w: i32,
+        screen_h: i32,
+    },
+    KernelTouchUp {
+        slot: i32,
+    },
+    KernelGyroInit,
+    KernelGyroReport {
+        x: i32,
+        y: i32,
+        z: i32,
+    },
+    KernelGnssInit,
+    KernelGnssReport {
+        latitude_e7: i32,
+        longitude_e7: i32,
+    },
+    KernelHwbpSet {
+        points: Vec<BreakPointSpec>,
+    },
+    KernelHwbpRemove,
+    KernelPtebpSet {
+        points: Vec<BreakPointSpec>,
+    },
+    KernelPtebpRemove,
+    KernelStepbpSet {
+        points: Vec<BreakPointSpec>,
+    },
+    KernelStepbpRemove,
+    KernelBpSnapshot,
+    KernelSyscallStart {
+        #[serde(default)]
+        tgid: Option<i32>,
+    },
+    KernelSyscallStop {
+        #[serde(default)]
+        tgid: Option<i32>,
+    },
+    KernelCntvctStart {
+        #[serde(default)]
+        tgid: Option<i32>,
+    },
+    KernelCntvctStop {
+        #[serde(default)]
+        tgid: Option<i32>,
+    },
+    KernelEnvGet {
+        thread_name: String,
+    },
+    KernelNull,
+    KernelExit,
 }
 
 fn default_max_hits() -> usize {
@@ -143,6 +224,9 @@ fn default_true() -> bool {
 }
 fn default_which() -> String {
     "start".to_string()
+}
+fn default_read_string_len() -> usize {
+    128
 }
 
 impl StepAction {
@@ -164,7 +248,66 @@ impl StepAction {
             Self::SignatureMatch { .. } => "signature_match",
             Self::InjectSo { .. } => "inject_so",
             Self::TimeHookPlan { .. } => "time_hook_plan",
+            Self::KernelInfo => "kernel_info",
+            Self::KernelMemRead { .. } => "kernel_mem_read",
+            Self::KernelMemWrite { .. } => "kernel_mem_write",
+            Self::KernelReadString { .. } => "kernel_read_string",
+            Self::KernelTouchInit { .. } => "kernel_touch_init",
+            Self::KernelTouchDown { .. } => "kernel_touch_down",
+            Self::KernelTouchMove { .. } => "kernel_touch_move",
+            Self::KernelTouchUp { .. } => "kernel_touch_up",
+            Self::KernelGyroInit => "kernel_gyro_init",
+            Self::KernelGyroReport { .. } => "kernel_gyro_report",
+            Self::KernelGnssInit => "kernel_gnss_init",
+            Self::KernelGnssReport { .. } => "kernel_gnss_report",
+            Self::KernelHwbpSet { .. } => "kernel_hwbp_set",
+            Self::KernelHwbpRemove => "kernel_hwbp_remove",
+            Self::KernelPtebpSet { .. } => "kernel_ptebp_set",
+            Self::KernelPtebpRemove => "kernel_ptebp_remove",
+            Self::KernelStepbpSet { .. } => "kernel_stepbp_set",
+            Self::KernelStepbpRemove => "kernel_stepbp_remove",
+            Self::KernelBpSnapshot => "kernel_bp_snapshot",
+            Self::KernelSyscallStart { .. } => "kernel_syscall_start",
+            Self::KernelSyscallStop { .. } => "kernel_syscall_stop",
+            Self::KernelCntvctStart { .. } => "kernel_cntvct_start",
+            Self::KernelCntvctStop { .. } => "kernel_cntvct_stop",
+            Self::KernelEnvGet { .. } => "kernel_env_get",
+            Self::KernelNull => "kernel_null",
+            Self::KernelExit => "kernel_exit",
         }
+    }
+
+    /// True for actions that require the LSDriver shared-memory session.
+    pub fn uses_kernel(&self) -> bool {
+        matches!(
+            self,
+            Self::KernelInfo
+                | Self::KernelMemRead { .. }
+                | Self::KernelMemWrite { .. }
+                | Self::KernelReadString { .. }
+                | Self::KernelTouchInit { .. }
+                | Self::KernelTouchDown { .. }
+                | Self::KernelTouchMove { .. }
+                | Self::KernelTouchUp { .. }
+                | Self::KernelGyroInit
+                | Self::KernelGyroReport { .. }
+                | Self::KernelGnssInit
+                | Self::KernelGnssReport { .. }
+                | Self::KernelHwbpSet { .. }
+                | Self::KernelHwbpRemove
+                | Self::KernelPtebpSet { .. }
+                | Self::KernelPtebpRemove
+                | Self::KernelStepbpSet { .. }
+                | Self::KernelStepbpRemove
+                | Self::KernelBpSnapshot
+                | Self::KernelSyscallStart { .. }
+                | Self::KernelSyscallStop { .. }
+                | Self::KernelCntvctStart { .. }
+                | Self::KernelCntvctStop { .. }
+                | Self::KernelEnvGet { .. }
+                | Self::KernelNull
+                | Self::KernelExit
+        )
     }
 
     pub fn required_tier(&self) -> SecurityTier {
@@ -174,7 +317,12 @@ impl StepAction {
             | Self::MemRead { .. }
             | Self::ModuleResolve { .. }
             | Self::ScanRegions
-            | Self::TargetFind { .. } => SecurityTier::T0,
+            | Self::TargetFind { .. }
+            | Self::KernelInfo
+            | Self::KernelMemRead { .. }
+            | Self::KernelReadString { .. }
+            | Self::KernelBpSnapshot
+            | Self::KernelNull => SecurityTier::T0,
             Self::ScanExact { .. }
             | Self::ScanXor { .. }
             | Self::PointerScan { .. }
@@ -182,8 +330,30 @@ impl StepAction {
             | Self::SignatureFilter { .. }
             | Self::SignatureScan { .. }
             | Self::SignatureMatch { .. } => SecurityTier::T1,
-            Self::MemWrite { .. } => SecurityTier::T2,
-            Self::InjectSo { .. } | Self::TimeHookPlan { .. } => SecurityTier::T3,
+            Self::MemWrite { .. }
+            | Self::KernelMemWrite { .. }
+            | Self::KernelTouchInit { .. }
+            | Self::KernelTouchDown { .. }
+            | Self::KernelTouchMove { .. }
+            | Self::KernelTouchUp { .. }
+            | Self::KernelGyroInit
+            | Self::KernelGyroReport { .. }
+            | Self::KernelGnssInit
+            | Self::KernelGnssReport { .. }
+            | Self::KernelExit => SecurityTier::T2,
+            Self::InjectSo { .. }
+            | Self::TimeHookPlan { .. }
+            | Self::KernelHwbpSet { .. }
+            | Self::KernelHwbpRemove
+            | Self::KernelPtebpSet { .. }
+            | Self::KernelPtebpRemove
+            | Self::KernelStepbpSet { .. }
+            | Self::KernelStepbpRemove
+            | Self::KernelSyscallStart { .. }
+            | Self::KernelSyscallStop { .. }
+            | Self::KernelCntvctStart { .. }
+            | Self::KernelCntvctStop { .. }
+            | Self::KernelEnvGet { .. } => SecurityTier::T3,
         }
     }
 }
@@ -254,6 +424,21 @@ impl WorkflowScript {
                 StepAction::MemWrite { hex_bytes, .. } => {
                     decode_hex_bytes(hex_bytes)?;
                 }
+                StepAction::KernelMemRead { len, .. } if *len == 0 || *len > 1024 * 1024 => {
+                    return Err(ScriptError::Validation(
+                        "kernel_mem_read len must be between 1 and 1 MiB".into(),
+                    ));
+                }
+                StepAction::KernelMemWrite { hex_bytes, .. } => {
+                    decode_hex_bytes(hex_bytes)?;
+                }
+                StepAction::KernelReadString { max_len, .. }
+                    if *max_len == 0 || *max_len > 4096 =>
+                {
+                    return Err(ScriptError::Validation(
+                        "kernel_read_string max_len must be between 1 and 4096".into(),
+                    ));
+                }
                 StepAction::TimeHookPlan { scale, .. } => {
                     TimeScaleController::new(*scale)?;
                 }
@@ -290,6 +475,17 @@ impl WorkflowScript {
         }
 
         let mem = LinuxProcessMemory::new(self.target_pid, self.io_mode);
+        let mut kernel_driver: Option<KernelDriver<MmapBackend>> =
+            if self.step.iter().any(StepAction::uses_kernel) {
+                let options = KernelOptions {
+                    target_pid: Some(self.target_pid),
+                    ..Default::default()
+                };
+                Some(KernelDriver::open(options)?)
+            } else {
+                None
+            };
+        let mut kernel_exited = false;
         let mut outcomes = Vec::with_capacity(self.step.len());
 
         for (index, step) in self.step.iter().enumerate() {
@@ -534,6 +730,185 @@ impl WorkflowScript {
                         "aarch64_trampoline_hex": hex::encode(stub),
                     })
                 }
+                StepAction::KernelInfo => {
+                    let driver = kernel_driver.as_mut().expect("kernel driver opened");
+                    let info = driver.memory_info()?;
+                    let scan = info.scan_regions();
+                    serde_json::json!({
+                        "module_count": info.modules.len(),
+                        "region_count": info.regions.len(),
+                        "modules": info.modules,
+                        "regions": info.regions,
+                        "scan_regions": scan,
+                    })
+                }
+                StepAction::KernelMemRead { addr, len } => {
+                    let driver = kernel_driver.as_mut().expect("kernel driver opened");
+                    let (bytes, bytes_read) = driver.read_bytes_with_count(*addr, *len)?;
+                    serde_json::json!({
+                        "addr": format!("{addr:#x}"),
+                        "len": len,
+                        "bytes_read": bytes_read,
+                        "hex": hex::encode(&bytes),
+                    })
+                }
+                StepAction::KernelMemWrite { addr, hex_bytes } => {
+                    let bytes = decode_hex_bytes(hex_bytes)?;
+                    if bytes.len() > policy.max_write_bytes {
+                        return Err(ScriptError::Validation(format!(
+                            "write length {} exceeds policy max_write_bytes {}",
+                            bytes.len(),
+                            policy.max_write_bytes
+                        )));
+                    }
+                    let driver = kernel_driver.as_mut().expect("kernel driver opened");
+                    let written = driver.vmem_write(*addr, &bytes)?;
+                    serde_json::json!({
+                        "addr": format!("{addr:#x}"),
+                        "written": written,
+                    })
+                }
+                StepAction::KernelReadString { addr, max_len } => {
+                    let driver = kernel_driver.as_mut().expect("kernel driver opened");
+                    let value = driver.read_string(*addr, *max_len)?;
+                    serde_json::json!({ "addr": format!("{addr:#x}"), "value": value })
+                }
+                StepAction::KernelTouchInit { slots } => {
+                    let driver = kernel_driver.as_mut().expect("kernel driver opened");
+                    let res = driver.init_touch(*slots)?;
+                    serde_json::json!({
+                        "status": res.status,
+                        "slots": res.slots,
+                        "position_x": res.position_x,
+                        "position_y": res.position_y,
+                    })
+                }
+                StepAction::KernelTouchDown {
+                    slot,
+                    x,
+                    y,
+                    screen_w,
+                    screen_h,
+                } => {
+                    let driver = kernel_driver.as_mut().expect("kernel driver opened");
+                    serde_json::to_value(driver.touch_down(*slot, *x, *y, *screen_w, *screen_h)?)
+                        .unwrap_or_default()
+                }
+                StepAction::KernelTouchMove {
+                    slot,
+                    x,
+                    y,
+                    screen_w,
+                    screen_h,
+                } => {
+                    let driver = kernel_driver.as_mut().expect("kernel driver opened");
+                    serde_json::to_value(driver.touch_move(*slot, *x, *y, *screen_w, *screen_h)?)
+                        .unwrap_or_default()
+                }
+                StepAction::KernelTouchUp { slot } => {
+                    let driver = kernel_driver.as_mut().expect("kernel driver opened");
+                    serde_json::to_value(driver.touch_up(*slot)?).unwrap_or_default()
+                }
+                StepAction::KernelGyroInit => {
+                    let driver = kernel_driver.as_mut().expect("kernel driver opened");
+                    let status = driver.init_gyro()?;
+                    serde_json::json!({ "status": status })
+                }
+                StepAction::KernelGyroReport { x, y, z } => {
+                    let driver = kernel_driver.as_mut().expect("kernel driver opened");
+                    let status = driver.report_gyro(*x, *y, *z)?;
+                    serde_json::json!({ "status": status, "x": x, "y": y, "z": z })
+                }
+                StepAction::KernelGnssInit => {
+                    let driver = kernel_driver.as_mut().expect("kernel driver opened");
+                    let status = driver.init_gnss()?;
+                    serde_json::json!({ "status": status })
+                }
+                StepAction::KernelGnssReport {
+                    latitude_e7,
+                    longitude_e7,
+                } => {
+                    let driver = kernel_driver.as_mut().expect("kernel driver opened");
+                    let status = driver.report_gnss(*latitude_e7, *longitude_e7)?;
+                    serde_json::json!({
+                        "status": status,
+                        "latitude_e7": latitude_e7,
+                        "longitude_e7": longitude_e7,
+                    })
+                }
+                StepAction::KernelHwbpSet { points } => {
+                    let driver = kernel_driver.as_mut().expect("kernel driver opened");
+                    let status = driver.set_hwbp(points)?;
+                    serde_json::json!({ "status": status, "point_count": points.len() })
+                }
+                StepAction::KernelHwbpRemove => {
+                    let driver = kernel_driver.as_mut().expect("kernel driver opened");
+                    let status = driver.remove_hwbp()?;
+                    serde_json::json!({ "status": status })
+                }
+                StepAction::KernelPtebpSet { points } => {
+                    let driver = kernel_driver.as_mut().expect("kernel driver opened");
+                    let status = driver.set_ptebp(points)?;
+                    serde_json::json!({ "status": status, "point_count": points.len() })
+                }
+                StepAction::KernelPtebpRemove => {
+                    let driver = kernel_driver.as_mut().expect("kernel driver opened");
+                    let status = driver.remove_ptebp()?;
+                    serde_json::json!({ "status": status })
+                }
+                StepAction::KernelStepbpSet { points } => {
+                    let driver = kernel_driver.as_mut().expect("kernel driver opened");
+                    let status = driver.set_stepbp(points)?;
+                    serde_json::json!({ "status": status, "point_count": points.len() })
+                }
+                StepAction::KernelStepbpRemove => {
+                    let driver = kernel_driver.as_mut().expect("kernel driver opened");
+                    let status = driver.remove_stepbp()?;
+                    serde_json::json!({ "status": status })
+                }
+                StepAction::KernelBpSnapshot => {
+                    let driver = kernel_driver.as_mut().expect("kernel driver opened");
+                    serde_json::to_value(driver.breakpoint_snapshot()).unwrap_or_default()
+                }
+                StepAction::KernelSyscallStart { tgid } => {
+                    let driver = kernel_driver.as_mut().expect("kernel driver opened");
+                    let res =
+                        driver.start_syscall_monitor(tgid.unwrap_or(self.target_pid as i32))?;
+                    serde_json::to_value(res).unwrap_or_default()
+                }
+                StepAction::KernelSyscallStop { tgid } => {
+                    let driver = kernel_driver.as_mut().expect("kernel driver opened");
+                    let res =
+                        driver.stop_syscall_monitor(tgid.unwrap_or(self.target_pid as i32))?;
+                    serde_json::to_value(res).unwrap_or_default()
+                }
+                StepAction::KernelCntvctStart { tgid } => {
+                    let driver = kernel_driver.as_mut().expect("kernel driver opened");
+                    let res =
+                        driver.start_cntvct_monitor(tgid.unwrap_or(self.target_pid as i32))?;
+                    serde_json::to_value(res).unwrap_or_default()
+                }
+                StepAction::KernelCntvctStop { tgid } => {
+                    let driver = kernel_driver.as_mut().expect("kernel driver opened");
+                    let res = driver.stop_cntvct_monitor(tgid.unwrap_or(self.target_pid as i32))?;
+                    serde_json::to_value(res).unwrap_or_default()
+                }
+                StepAction::KernelEnvGet { thread_name } => {
+                    let driver = kernel_driver.as_mut().expect("kernel driver opened");
+                    let res = driver.get_env_params(thread_name)?;
+                    serde_json::to_value(res).unwrap_or_default()
+                }
+                StepAction::KernelNull => {
+                    let driver = kernel_driver.as_mut().expect("kernel driver opened");
+                    driver.null_io()?;
+                    serde_json::json!({ "ok": true })
+                }
+                StepAction::KernelExit => {
+                    let driver = kernel_driver.as_mut().expect("kernel driver opened");
+                    driver.kernel_exit()?;
+                    kernel_exited = true;
+                    serde_json::json!({ "ok": true })
+                }
             };
 
             outcomes.push(StepOutcome {
@@ -542,6 +917,12 @@ impl WorkflowScript {
                 tier: step.required_tier(),
                 data,
             });
+        }
+
+        if let Some(driver) = kernel_driver.as_mut() {
+            if !kernel_exited {
+                let _ = driver.kernel_exit();
+            }
         }
 
         Ok(WorkflowReport {
@@ -668,5 +1049,53 @@ pattern = "ZZ"
 "#
         );
         assert!(WorkflowScript::parse_str(&bad_pattern).is_err());
+
+        let kernel_script = format!(
+            r#"
+version = 1
+target_pid = {pid}
+[[step]]
+action = "kernel_mem_read"
+addr = 65536
+len = 64
+[[step]]
+action = "kernel_touch_down"
+slot = 0
+x = 10
+y = 20
+screen_w = 100
+screen_h = 200
+[[step]]
+action = "kernel_hwbp_set"
+points = [{{ hit_addr = 4096, bt = 4, bl = 4, bs = 2 }}]
+[[step]]
+action = "kernel_env_get"
+thread_name = "main"
+[[step]]
+action = "kernel_exit"
+"#
+        );
+        let script = WorkflowScript::parse_str(&kernel_script).unwrap();
+        assert_eq!(script.required_tier(), SecurityTier::T3);
+        assert_eq!(script.step.len(), 5);
+        assert!(script.step[0].uses_kernel());
+        assert_eq!(script.step[0].name(), "kernel_mem_read");
+        assert!(matches!(script.step[2], StepAction::KernelHwbpSet { .. }));
+        assert_eq!(script.step[4].required_tier(), SecurityTier::T2);
+        // Policy gate rejects T3 kernel actions before any connection attempt.
+        let err = script.execute(&SecurityPolicy::default()).unwrap_err();
+        assert!(matches!(err, ScriptError::PolicyDenied { .. }));
+
+        let bad_kernel_hex = format!(
+            r#"
+version = 1
+target_pid = {pid}
+[[step]]
+action = "kernel_mem_write"
+addr = 4096
+hex_bytes = "ZZ"
+"#
+        );
+        assert!(WorkflowScript::parse_str(&bad_kernel_hex).is_err());
     }
 }

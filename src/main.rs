@@ -1,6 +1,7 @@
 use android_dma_rs::{list_heaps, probe_owned_buffer, DEFAULT_HEAP_ROOT};
 use clap::{Parser, Subcommand};
 use dma_inject::query_hw_debug_caps;
+use dma_kernel::{BreakPointSpec, KernelDriver, KernelOptions, MmapBackend, BP_SCOPE_ALL_THREADS};
 use dma_proc::{
     collect_scan_regions, disassemble_aarch64, dump_module_to_file, dump_range_to_file,
     elf::{resolve_symbol_in_file, ElfLayout},
@@ -182,6 +183,138 @@ enum Commands {
         #[arg(default_value_t = 256)]
         max_hits: usize,
     },
+    /// Interact with the LSDriver kernel module (`kernel/lsdriver`, Linux-android-arm64 parity).
+    Kernel {
+        /// Target PID/TGID used by vmem/BP/monitor/env requests.
+        #[arg(long, global = true)]
+        pid: Option<u32>,
+        /// Virtual touch slots initialized during connect (1..=9; 0 disables).
+        #[arg(long, global = true, default_value_t = 0)]
+        touch_slots: i32,
+        /// Initialize virtual gyroscope in the kernel during connect.
+        #[arg(long, global = true)]
+        init_gyro: bool,
+        /// Initialize virtual GNSS in the kernel during connect.
+        #[arg(long, global = true)]
+        init_gnss: bool,
+        /// Kernel handshake timeout in milliseconds.
+        #[arg(long, global = true, default_value_t = 8000)]
+        connect_timeout_ms: u64,
+        /// Per-request kernel reply timeout in milliseconds (0 = unbounded).
+        #[arg(long, global = true, default_value_t = 10000)]
+        request_timeout_ms: u64,
+        #[command(subcommand)]
+        command: KernelCommands,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum KernelCommands {
+    /// Query `virtual_memory` modules/regions and merged scan regions.
+    Info,
+    /// Kernel virtual memory read (chunked 0x1000, driver.h semantics).
+    Read {
+        addr_hex: String,
+        len: usize,
+    },
+    /// Kernel virtual memory write (chunked 0x1000).
+    Write {
+        addr_hex: String,
+        hex_bytes: String,
+    },
+    /// Kernel virtual memory NUL-terminated string read.
+    ReadString {
+        addr_hex: String,
+        #[arg(default_value_t = 128)]
+        max_len: usize,
+    },
+    /// Initialize virtual touch (`touch_init`).
+    TouchInit {
+        slots: i32,
+    },
+    /// Report virtual touch down (`touch_down`).
+    TouchDown {
+        slot: i32,
+        x: i32,
+        y: i32,
+        screen_w: i32,
+        screen_h: i32,
+    },
+    /// Report virtual touch move (`touch_move`).
+    TouchMove {
+        slot: i32,
+        x: i32,
+        y: i32,
+        screen_w: i32,
+        screen_h: i32,
+    },
+    /// Report virtual touch up (`touch_up`, dummy 1x1 geometry).
+    TouchUp {
+        slot: i32,
+    },
+    /// Initialize virtual gyroscope hook (`gyro_init`).
+    GyroInit,
+    /// Report virtual gyroscope data in milli-radians/s (`gyro_report`).
+    GyroReport {
+        x: i32,
+        y: i32,
+        z: i32,
+    },
+    /// Initialize virtual GNSS hook (`gnss_init`).
+    GnssInit,
+    /// Report virtual GNSS coordinates in degrees*1e7 (`gnss_report`).
+    GnssReport {
+        latitude_e7: i32,
+        longitude_e7: i32,
+    },
+    /// Set hardware breakpoints (`hwbp_set`), each `--point ADDR[:BT:BL:BS]`.
+    HwbpSet {
+        #[arg(long = "point", value_parser = parse_bp_spec)]
+        points: Vec<BreakPointSpec>,
+    },
+    HwbpRemove,
+    /// Set PTE UXN breakpoints (`ptebp_set`).
+    PtebpSet {
+        #[arg(long = "point", value_parser = parse_bp_spec)]
+        points: Vec<BreakPointSpec>,
+    },
+    PtebpRemove,
+    /// Set single-step PC breakpoints (`stepbp_set`).
+    StepbpSet {
+        #[arg(long = "point", value_parser = parse_bp_spec)]
+        points: Vec<BreakPointSpec>,
+    },
+    StepbpRemove,
+    /// Read `req->bp_info` hit records snapshot.
+    BpSnapshot,
+    /// Start syscall monitor (`syscall_monitor_set`).
+    SyscallStart {
+        #[arg(long)]
+        tgid: i32,
+    },
+    /// Stop syscall monitor (`syscall_monitor_remove`).
+    SyscallStop {
+        #[arg(long)]
+        tgid: i32,
+    },
+    /// Start CNTVCT_EL0 read monitor (`cntvct_monitor_set`).
+    CntvctStart {
+        #[arg(long)]
+        tgid: i32,
+    },
+    /// Stop CNTVCT_EL0 read monitor (`cntvct_monitor_remove`).
+    CntvctStop {
+        #[arg(long)]
+        tgid: i32,
+    },
+    /// Query thread `tpidr_el0` and PACGA key (`env_get_params`).
+    EnvGet {
+        thread_name: String,
+    },
+    /// Send `request_op_none`.
+    Null,
+    /// Send `kernel_exit` (stop kernel dispatch/connect threads).
+    Exit,
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -471,6 +604,221 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "count": hits.len(),
                 "matches": hits,
             }))
+        }
+        Commands::Kernel {
+            pid,
+            touch_slots,
+            init_gyro,
+            init_gnss,
+            connect_timeout_ms,
+            request_timeout_ms,
+            command,
+        } => {
+            let options = KernelOptions {
+                touch_slots,
+                init_gyro,
+                init_gnss,
+                connect_timeout: std::time::Duration::from_millis(connect_timeout_ms),
+                request_timeout: if request_timeout_ms == 0 {
+                    None
+                } else {
+                    Some(std::time::Duration::from_millis(request_timeout_ms))
+                },
+                target_pid: pid,
+            };
+            let mut driver: KernelDriver<MmapBackend> = KernelDriver::open(options)?;
+            run_kernel_command(&mut driver, command)
+        }
+    }
+}
+
+fn parse_bp_spec(input: &str) -> Result<BreakPointSpec, String> {
+    let parts: Vec<&str> = input.split(':').collect();
+    let parse_addr = |s: &str| -> Result<u64, String> {
+        let t = s.trim().trim_start_matches("0x").trim_start_matches("0X");
+        u64::from_str_radix(t, 16).map_err(|e| format!("invalid address `{s}`: {e}"))
+    };
+    if parts.len() == 1 {
+        return Ok(BreakPointSpec::execute(
+            parse_addr(parts[0])?,
+            BP_SCOPE_ALL_THREADS,
+        ));
+    }
+    if parts.len() != 4 {
+        return Err("expected `ADDR[:BT:BL:BS]` e.g. 0x70001234:4:4:2".into());
+    }
+    let hit_addr = parse_addr(parts[0])?;
+    let bt = parts[1]
+        .parse::<i32>()
+        .map_err(|e| format!("invalid bt `{}`: {e}", parts[1]))?;
+    let bl = parts[2]
+        .parse::<i32>()
+        .map_err(|e| format!("invalid bl `{}`: {e}", parts[2]))?;
+    let bs = parts[3]
+        .parse::<i32>()
+        .map_err(|e| format!("invalid bs `{}`: {e}", parts[3]))?;
+    Ok(BreakPointSpec::new(hit_addr, bt, bl, bs))
+}
+
+fn run_kernel_command(
+    driver: &mut KernelDriver<MmapBackend>,
+    command: KernelCommands,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use dma_kernel::RequestOp;
+    match command {
+        KernelCommands::Info => {
+            let info = driver.memory_info()?;
+            let scan_regions = info.scan_regions();
+            print_json(&serde_json::json!({
+                "pid": driver.target_pid(),
+                "module_count": info.modules.len(),
+                "region_count": info.regions.len(),
+                "modules": info.modules,
+                "regions": info.regions,
+                "scan_regions": scan_regions,
+            }))
+        }
+        KernelCommands::Read { addr_hex, len } => {
+            let addr = parse_hex_u64(&addr_hex)?;
+            let (bytes, bytes_read) = driver.read_bytes_with_count(addr, len)?;
+            print_json(&serde_json::json!({
+                "pid": driver.target_pid(),
+                "addr": format!("{addr:#x}"),
+                "len": len,
+                "bytes_read": bytes_read,
+                "hex": hex::encode(&bytes),
+            }))
+        }
+        KernelCommands::Write {
+            addr_hex,
+            hex_bytes,
+        } => {
+            let addr = parse_hex_u64(&addr_hex)?;
+            let bytes = decode_hex_bytes(&hex_bytes)?;
+            let written = driver.vmem_write(addr, &bytes)?;
+            print_json(&serde_json::json!({
+                "pid": driver.target_pid(),
+                "addr": format!("{addr:#x}"),
+                "written": written,
+            }))
+        }
+        KernelCommands::ReadString { addr_hex, max_len } => {
+            let addr = parse_hex_u64(&addr_hex)?;
+            let value = driver.read_string(addr, max_len)?;
+            print_json(&serde_json::json!({
+                "pid": driver.target_pid(),
+                "addr": format!("{addr:#x}"),
+                "value": value,
+            }))
+        }
+        KernelCommands::TouchInit { slots } => {
+            let res = driver.init_touch(slots)?;
+            print_json(&serde_json::json!({
+                "op": "touch_init",
+                "status": res.status,
+                "slots": res.slots,
+                "position_x": res.position_x,
+                "position_y": res.position_y,
+            }))
+        }
+        KernelCommands::TouchDown {
+            slot,
+            x,
+            y,
+            screen_w,
+            screen_h,
+        } => print_json(&driver.touch_down(slot, x, y, screen_w, screen_h)?),
+        KernelCommands::TouchMove {
+            slot,
+            x,
+            y,
+            screen_w,
+            screen_h,
+        } => print_json(&driver.touch_move(slot, x, y, screen_w, screen_h)?),
+        KernelCommands::TouchUp { slot } => print_json(&driver.touch_up(slot)?),
+        KernelCommands::GyroInit => {
+            let status = driver.init_gyro()?;
+            print_json(&serde_json::json!({ "op": "gyro_init", "status": status }))
+        }
+        KernelCommands::GyroReport { x, y, z } => {
+            let status = driver.report_gyro(x, y, z)?;
+            print_json(&serde_json::json!({
+                "op": "gyro_report",
+                "status": status,
+                "x_mrad_s": x,
+                "y_mrad_s": y,
+                "z_mrad_s": z,
+            }))
+        }
+        KernelCommands::GnssInit => {
+            let status = driver.init_gnss()?;
+            print_json(&serde_json::json!({ "op": "gnss_init", "status": status }))
+        }
+        KernelCommands::GnssReport {
+            latitude_e7,
+            longitude_e7,
+        } => {
+            let status = driver.report_gnss(latitude_e7, longitude_e7)?;
+            print_json(&serde_json::json!({
+                "op": "gnss_report",
+                "status": status,
+                "latitude_e7": latitude_e7,
+                "longitude_e7": longitude_e7,
+            }))
+        }
+        KernelCommands::HwbpSet { points } => {
+            let status = driver.set_hwbp(&points)?;
+            print_json(&serde_json::json!({
+                "op": RequestOp::HwbpSet.name(),
+                "status": status,
+                "point_count": points.len(),
+            }))
+        }
+        KernelCommands::HwbpRemove => {
+            let status = driver.remove_hwbp()?;
+            print_json(&serde_json::json!({ "op": RequestOp::HwbpRemove.name(), "status": status }))
+        }
+        KernelCommands::PtebpSet { points } => {
+            let status = driver.set_ptebp(&points)?;
+            print_json(&serde_json::json!({
+                "op": RequestOp::PtebpSet.name(),
+                "status": status,
+                "point_count": points.len(),
+            }))
+        }
+        KernelCommands::PtebpRemove => {
+            let status = driver.remove_ptebp()?;
+            print_json(
+                &serde_json::json!({ "op": RequestOp::PtebpRemove.name(), "status": status }),
+            )
+        }
+        KernelCommands::StepbpSet { points } => {
+            let status = driver.set_stepbp(&points)?;
+            print_json(&serde_json::json!({
+                "op": RequestOp::StepbpSet.name(),
+                "status": status,
+                "point_count": points.len(),
+            }))
+        }
+        KernelCommands::StepbpRemove => {
+            let status = driver.remove_stepbp()?;
+            print_json(
+                &serde_json::json!({ "op": RequestOp::StepbpRemove.name(), "status": status }),
+            )
+        }
+        KernelCommands::BpSnapshot => print_json(&driver.breakpoint_snapshot()),
+        KernelCommands::SyscallStart { tgid } => print_json(&driver.start_syscall_monitor(tgid)?),
+        KernelCommands::SyscallStop { tgid } => print_json(&driver.stop_syscall_monitor(tgid)?),
+        KernelCommands::CntvctStart { tgid } => print_json(&driver.start_cntvct_monitor(tgid)?),
+        KernelCommands::CntvctStop { tgid } => print_json(&driver.stop_cntvct_monitor(tgid)?),
+        KernelCommands::EnvGet { thread_name } => print_json(&driver.get_env_params(&thread_name)?),
+        KernelCommands::Null => {
+            driver.null_io()?;
+            print_json(&serde_json::json!({ "op": "none", "ok": true }))
+        }
+        KernelCommands::Exit => {
+            driver.kernel_exit()?;
+            print_json(&serde_json::json!({ "op": "kernel_exit", "ok": true }))
         }
     }
 }

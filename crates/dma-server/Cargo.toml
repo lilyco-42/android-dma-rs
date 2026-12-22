@@ -16,6 +16,7 @@ android-dma-rs = { path = "../.." }
 axum.workspace = true
 clap.workspace = true
 dma-inject.workspace = true
+dma-kernel.workspace = true
 dma-proc.workspace = true
 dma-scan.workspace = true
 dma-script.workspace = true

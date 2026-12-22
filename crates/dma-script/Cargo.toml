@@ -12,6 +12,7 @@ caps.workspace = true
 dma-proc.workspace = true
 dma-scan.workspace = true
 dma-inject.workspace = true
+dma-kernel.workspace = true
 hex.workspace = true
 nix.workspace = true
 serde.workspace = true

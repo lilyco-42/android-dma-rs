@@ -3,6 +3,7 @@
 
 use crate::{list_heaps, probe_owned_buffer, HeapInfo, ProbeReport, DEFAULT_HEAP_ROOT};
 use dma_inject::{PtraceInjector, RemoteInjectResult};
+use dma_kernel::{BreakPointSpec, KernelDriver, KernelOptions, MmapBackend};
 use dma_proc::{
     collect_scan_regions, elf::ElfLayout, find_pid_by_package, read_process_maps,
     resolve_module_address, summarize_modules, IoMode, LinuxProcessMemory, MemoryRegion,
@@ -18,6 +19,7 @@ use dma_script::{inspect_capabilities, script::decode_hex_bytes, CapabilityRepor
 use lilyco::prelude::{AppError, Router, SafetyTier};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use std::sync::{Mutex, OnceLock};
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct ListRequest {
@@ -396,6 +398,341 @@ fn inject_so(req: InjectSoRequest) -> Result<RemoteInjectResult, AppError> {
         .map_err(|e| AppError::Runtime(e.to_string()))
 }
 
+// ---------------------------------------------------------------------------
+// LSDriver kernel-mode adapter commands (persistent session)
+// ---------------------------------------------------------------------------
+
+static KERNEL_SESSION: OnceLock<Mutex<Option<KernelDriver<MmapBackend>>>> = OnceLock::new();
+
+fn kernel_mutex() -> &'static Mutex<Option<KernelDriver<MmapBackend>>> {
+    KERNEL_SESSION.get_or_init(|| Mutex::new(None))
+}
+
+fn with_kernel<T>(
+    pid: Option<u32>,
+    options: KernelOptions,
+    f: impl FnOnce(&mut KernelDriver<MmapBackend>) -> Result<T, dma_kernel::KernelError>,
+) -> Result<T, AppError> {
+    let mut guard = kernel_mutex()
+        .lock()
+        .map_err(|_| AppError::Runtime("kernel session mutex poisoned".into()))?;
+    if guard.is_none() {
+        let mut opts = options;
+        opts.target_pid = pid;
+        let driver = KernelDriver::open(opts).map_err(|e| AppError::Runtime(e.to_string()))?;
+        *guard = Some(driver);
+    } else if let Some(pid) = pid {
+        if let Some(driver) = guard.as_mut() {
+            driver.set_target_pid(pid);
+        }
+    }
+    let driver = guard
+        .as_mut()
+        .ok_or_else(|| AppError::Runtime("kernel session unavailable".into()))?;
+    f(driver).map_err(|e| AppError::Runtime(e.to_string()))
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct KernelPidRequest {
+    /// Target process PID/TGID.
+    pub pid: u32,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct KernelReadRequest {
+    pub pid: u32,
+    /// Kernel virtual address.
+    pub addr: u64,
+    /// Byte count (1..=1048576).
+    #[schemars(range(min = 1, max = 1048576))]
+    pub len: usize,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct KernelWriteRequest {
+    pub pid: u32,
+    pub addr: u64,
+    /// Hex-encoded bytes.
+    pub hex_bytes: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct KernelTouchRequest {
+    #[schemars(range(min = 1))]
+    pub pid: u32,
+    /// Touch action: init, down, move, up.
+    pub action: String,
+    /// Slots for `touch_init` (1..=9); defaults to 1 for init.
+    pub touch_slots: Option<i32>,
+    pub slot: Option<i32>,
+    pub x: Option<i32>,
+    pub y: Option<i32>,
+    pub screen_w: Option<i32>,
+    pub screen_h: Option<i32>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct KernelSensorRequest {
+    #[schemars(range(min = 1))]
+    pub pid: u32,
+    /// gyro or gnss.
+    pub sensor: String,
+    /// When true only runs gyro_init/gnss_init.
+    pub init_only: Option<bool>,
+    pub x: Option<i32>,
+    pub y: Option<i32>,
+    pub z: Option<i32>,
+    pub latitude_e7: Option<i32>,
+    pub longitude_e7: Option<i32>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct KernelBpPointRequest {
+    pub hit_addr: u64,
+    pub bt: i32,
+    pub bl: i32,
+    pub bs: i32,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct KernelBpRequest {
+    #[schemars(range(min = 1))]
+    pub pid: u32,
+    /// hwbp, ptebp or stepbp.
+    pub kind: String,
+    /// set, remove or snapshot.
+    pub action: String,
+    pub points: Option<Vec<KernelBpPointRequest>>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct KernelMonitorRequest {
+    #[schemars(range(min = 1))]
+    pub pid: u32,
+    /// syscall or cntvct.
+    pub kind: String,
+    /// start or stop.
+    pub action: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct KernelEnvRequest {
+    #[schemars(range(min = 1))]
+    pub pid: u32,
+    /// Target thread name (max 15 bytes).
+    pub thread_name: String,
+}
+
+fn kernel_info(req: KernelPidRequest) -> Result<serde_json::Value, AppError> {
+    with_kernel(Some(req.pid), KernelOptions::default(), |driver| {
+        let info = driver.memory_info()?;
+        let scan = info.scan_regions();
+        Ok(serde_json::json!({
+            "pid": driver.target_pid(),
+            "module_count": info.modules.len(),
+            "region_count": info.regions.len(),
+            "modules": info.modules,
+            "regions": info.regions,
+            "scan_regions": scan,
+        }))
+    })
+}
+
+fn kernel_read(req: KernelReadRequest) -> Result<serde_json::Value, AppError> {
+    with_kernel(Some(req.pid), KernelOptions::default(), |driver| {
+        let (bytes, bytes_read) = driver.read_bytes_with_count(req.addr, req.len)?;
+        Ok(serde_json::json!({
+            "pid": driver.target_pid(),
+            "addr": format!("{:#x}", req.addr),
+            "len": req.len,
+            "bytes_read": bytes_read,
+            "hex": hex::encode(bytes),
+        }))
+    })
+}
+
+fn kernel_write(req: KernelWriteRequest) -> Result<serde_json::Value, AppError> {
+    let bytes = decode_hex_bytes(&req.hex_bytes).map_err(|e| AppError::Runtime(e.to_string()))?;
+    with_kernel(Some(req.pid), KernelOptions::default(), |driver| {
+        let written = driver.vmem_write(req.addr, &bytes)?;
+        Ok(serde_json::json!({
+            "pid": driver.target_pid(),
+            "addr": format!("{:#x}", req.addr),
+            "written": written,
+        }))
+    })
+}
+
+fn kernel_touch(req: KernelTouchRequest) -> Result<serde_json::Value, AppError> {
+    let action = req.action.to_ascii_lowercase();
+    let slots = req
+        .touch_slots
+        .unwrap_or(if action == "init" { 1 } else { 0 });
+    let options = KernelOptions {
+        touch_slots: if action == "init" { 0 } else { slots },
+        ..Default::default()
+    };
+    with_kernel(Some(req.pid), options, |driver| match action.as_str() {
+        "init" => {
+            let res = driver.init_touch(slots)?;
+            Ok(serde_json::json!({
+                "op": "touch_init",
+                "status": res.status,
+                "slots": res.slots,
+                "position_x": res.position_x,
+                "position_y": res.position_y,
+            }))
+        }
+        "down" | "move" => {
+            let slot = req.slot.unwrap_or(0);
+            let x = req.x.unwrap_or(0);
+            let y = req.y.unwrap_or(0);
+            let sw = req.screen_w.unwrap_or(1);
+            let sh = req.screen_h.unwrap_or(1);
+            let outcome = if action == "down" {
+                driver.touch_down(slot, x, y, sw, sh)?
+            } else {
+                driver.touch_move(slot, x, y, sw, sh)?
+            };
+            serde_json::to_value(outcome)
+                .map_err(|e| dma_kernel::KernelError::Invalid(e.to_string()))
+        }
+        "up" => {
+            let outcome = driver.touch_up(req.slot.unwrap_or(0))?;
+            serde_json::to_value(outcome)
+                .map_err(|e| dma_kernel::KernelError::Invalid(e.to_string()))
+        }
+        other => Err(dma_kernel::KernelError::Invalid(format!(
+            "unknown touch action `{other}`"
+        ))),
+    })
+}
+
+fn kernel_sensor(req: KernelSensorRequest) -> Result<serde_json::Value, AppError> {
+    let sensor = req.sensor.to_ascii_lowercase();
+    with_kernel(Some(req.pid), KernelOptions::default(), |driver| {
+        if sensor == "gyro" {
+            if req.init_only.unwrap_or(false) {
+                let status = driver.init_gyro()?;
+                return Ok(serde_json::json!({ "op": "gyro_init", "status": status }));
+            }
+            let status =
+                driver.report_gyro(req.x.unwrap_or(0), req.y.unwrap_or(0), req.z.unwrap_or(0))?;
+            Ok(serde_json::json!({
+                "op": "gyro_report",
+                "status": status,
+                "x": req.x.unwrap_or(0),
+                "y": req.y.unwrap_or(0),
+                "z": req.z.unwrap_or(0),
+            }))
+        } else if sensor == "gnss" {
+            if req.init_only.unwrap_or(false) {
+                let status = driver.init_gnss()?;
+                return Ok(serde_json::json!({ "op": "gnss_init", "status": status }));
+            }
+            let status =
+                driver.report_gnss(req.latitude_e7.unwrap_or(0), req.longitude_e7.unwrap_or(0))?;
+            Ok(serde_json::json!({
+                "op": "gnss_report",
+                "status": status,
+                "latitude_e7": req.latitude_e7.unwrap_or(0),
+                "longitude_e7": req.longitude_e7.unwrap_or(0),
+            }))
+        } else {
+            Err(dma_kernel::KernelError::Invalid(format!(
+                "unknown sensor `{sensor}` (expected gyro|gnss)"
+            )))
+        }
+    })
+}
+
+fn kernel_bp(req: KernelBpRequest) -> Result<serde_json::Value, AppError> {
+    let kind = req.kind.to_ascii_lowercase();
+    let action = req.action.to_ascii_lowercase();
+    if !matches!(kind.as_str(), "hwbp" | "ptebp" | "stepbp") {
+        return Err(AppError::Runtime(format!(
+            "unknown breakpoint kind `{kind}` (expected hwbp|ptebp|stepbp)"
+        )));
+    }
+    if !matches!(action.as_str(), "set" | "remove" | "snapshot") {
+        return Err(AppError::Runtime(format!(
+            "unknown breakpoint action `{action}` (expected set|remove|snapshot)"
+        )));
+    }
+    let specs: Vec<BreakPointSpec> = req
+        .points
+        .as_deref()
+        .unwrap_or(&[])
+        .iter()
+        .map(|p| BreakPointSpec::new(p.hit_addr, p.bt, p.bl, p.bs))
+        .collect();
+    with_kernel(Some(req.pid), KernelOptions::default(), |driver| {
+        if action == "snapshot" {
+            let snap = driver.breakpoint_snapshot();
+            return serde_json::to_value(snap)
+                .map_err(|e| dma_kernel::KernelError::Invalid(e.to_string()));
+        }
+        let status = match (action.as_str(), kind.as_str()) {
+            ("set", "hwbp") => driver.set_hwbp(&specs)?,
+            ("set", "ptebp") => driver.set_ptebp(&specs)?,
+            ("set", _) => driver.set_stepbp(&specs)?,
+            ("remove", "hwbp") => driver.remove_hwbp()?,
+            ("remove", "ptebp") => driver.remove_ptebp()?,
+            (_, _) => driver.remove_stepbp()?,
+        };
+        Ok(serde_json::json!({
+            "kind": kind,
+            "action": action,
+            "status": status,
+            "point_count": specs.len(),
+        }))
+    })
+}
+
+fn kernel_monitor(req: KernelMonitorRequest) -> Result<serde_json::Value, AppError> {
+    let kind = req.kind.to_ascii_lowercase();
+    let action = req.action.to_ascii_lowercase();
+    let start = match action.as_str() {
+        "start" => true,
+        "stop" => false,
+        other => {
+            return Err(AppError::Runtime(format!(
+                "unknown monitor action `{other}` (expected start|stop)"
+            )))
+        }
+    };
+    with_kernel(Some(req.pid), KernelOptions::default(), |driver| {
+        let tgid = req.pid as i32;
+        let res = match (kind.as_str(), start) {
+            ("syscall", true) => driver.start_syscall_monitor(tgid)?,
+            ("syscall", false) => driver.stop_syscall_monitor(tgid)?,
+            ("cntvct", true) => driver.start_cntvct_monitor(tgid)?,
+            ("cntvct", false) => driver.stop_cntvct_monitor(tgid)?,
+            (other, _) => {
+                return Err(dma_kernel::KernelError::Invalid(format!(
+                    "unknown monitor kind `{other}`"
+                )))
+            }
+        };
+        serde_json::to_value(res).map_err(|e| dma_kernel::KernelError::Invalid(e.to_string()))
+    })
+}
+
+fn kernel_env(req: KernelEnvRequest) -> Result<serde_json::Value, AppError> {
+    with_kernel(Some(req.pid), KernelOptions::default(), |driver| {
+        let res = driver.get_env_params(&req.thread_name)?;
+        Ok(serde_json::json!({
+            "status": res.status,
+            "thread_name": res.params.thread_name,
+            "tpidr_el0_hex": format!("{:#x}", res.params.tpidr_el0),
+            "pacga_lo_hex": format!("{:#x}", res.params.pacga_lo),
+            "pacga_hi_hex": format!("{:#x}", res.params.pacga_hi),
+            "tls_status": res.params.tls_status,
+            "pacga_status": res.params.pacga_status,
+        }))
+    })
+}
+
 pub fn router() -> Router {
     Router::named("android-dma")
         .command("list", "枚举 Android/Linux DMA-BUF heaps", list)
@@ -449,6 +786,38 @@ pub fn router() -> Router {
             "规划或通过 ptrace 远程装载 Rust cdylib .so",
             inject_so,
         )
+        .command(
+            "kernel_info",
+            "LSDriver 内核虚拟内存模块/区域枚举",
+            kernel_info,
+        )
+        .command("kernel_read", "LSDriver 内核态虚拟内存读取", kernel_read)
+        .command("kernel_write", "LSDriver 内核态虚拟内存写入", kernel_write)
+        .command(
+            "kernel_touch",
+            "LSDriver 虚拟触摸初始化/按下/移动/抬起",
+            kernel_touch,
+        )
+        .command(
+            "kernel_sensor",
+            "LSDriver 虚拟陀螺仪/定位上报",
+            kernel_sensor,
+        )
+        .command(
+            "kernel_bp",
+            "LSDriver 硬件/PTE/单步断点设置、移除与快照",
+            kernel_bp,
+        )
+        .command(
+            "kernel_monitor",
+            "LSDriver syscall/CNTVCT 监控启停",
+            kernel_monitor,
+        )
+        .command(
+            "kernel_env",
+            "LSDriver 线程 tpidr_el0 与 PACGA 参数查询",
+            kernel_env,
+        )
         .safety("list", SafetyTier::ReadOnly)
         .safety("policy", SafetyTier::ReadOnly)
         .safety("maps", SafetyTier::ReadOnly)
@@ -464,6 +833,14 @@ pub fn router() -> Router {
         .safety("signature_match", SafetyTier::Confirm)
         .safety("mem_write", SafetyTier::Token)
         .safety("inject_so", SafetyTier::NeverAuto)
+        .safety("kernel_info", SafetyTier::ReadOnly)
+        .safety("kernel_read", SafetyTier::ReadOnly)
+        .safety("kernel_touch", SafetyTier::Token)
+        .safety("kernel_sensor", SafetyTier::Token)
+        .safety("kernel_write", SafetyTier::Token)
+        .safety("kernel_bp", SafetyTier::NeverAuto)
+        .safety("kernel_monitor", SafetyTier::NeverAuto)
+        .safety("kernel_env", SafetyTier::NeverAuto)
         .default_command("list")
 }
 
@@ -512,6 +889,38 @@ mod tests {
         );
         assert_eq!(
             registry.get("inject_so").unwrap().schema.safety,
+            SafetyTier::NeverAuto
+        );
+        assert_eq!(
+            registry.get("kernel_info").unwrap().schema.safety,
+            SafetyTier::ReadOnly
+        );
+        assert_eq!(
+            registry.get("kernel_read").unwrap().schema.safety,
+            SafetyTier::ReadOnly
+        );
+        assert_eq!(
+            registry.get("kernel_write").unwrap().schema.safety,
+            SafetyTier::Token
+        );
+        assert_eq!(
+            registry.get("kernel_touch").unwrap().schema.safety,
+            SafetyTier::Token
+        );
+        assert_eq!(
+            registry.get("kernel_sensor").unwrap().schema.safety,
+            SafetyTier::Token
+        );
+        assert_eq!(
+            registry.get("kernel_bp").unwrap().schema.safety,
+            SafetyTier::NeverAuto
+        );
+        assert_eq!(
+            registry.get("kernel_monitor").unwrap().schema.safety,
+            SafetyTier::NeverAuto
+        );
+        assert_eq!(
+            registry.get("kernel_env").unwrap().schema.safety,
             SafetyTier::NeverAuto
         );
     }

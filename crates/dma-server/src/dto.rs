@@ -435,3 +435,274 @@ pub struct SignatureMatchesResponse {
     pub matches: Vec<String>,
     pub appended_to: Option<String>,
 }
+
+// ---------------------------------------------------------------------------
+// LSDriver kernel-mode protocol DTOs (dma-kernel / kernel/lsdriver)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct KernelOpenRequest {
+    #[serde(default)]
+    pub pid: Option<u32>,
+    #[serde(default)]
+    pub touch_slots: Option<i32>,
+    #[serde(default)]
+    pub init_gyro: Option<bool>,
+    #[serde(default)]
+    pub init_gnss: Option<bool>,
+    #[serde(default)]
+    pub connect_timeout_ms: Option<u64>,
+    #[serde(default)]
+    pub request_timeout_ms: Option<u64>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct KernelOpenResponse {
+    pub connected: bool,
+    pub request_obj_size: usize,
+    pub request_address_hex: String,
+    pub pid: i32,
+    pub touch_initialized: bool,
+    pub gyro_initialized: bool,
+    pub gnss_initialized: bool,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct KernelStatusResponse {
+    pub open: bool,
+    pub pid: Option<i32>,
+    pub touch_initialized: bool,
+    pub gyro_initialized: bool,
+    pub gnss_initialized: bool,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct KernelClosedResponse {
+    pub closed: bool,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct KernelSegmentDto {
+    pub index: i16,
+    pub prot: u8,
+    pub start_hex: String,
+    pub end_hex: String,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct KernelModuleDto {
+    pub name: String,
+    pub segments: Vec<KernelSegmentDto>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct KernelRangeDto {
+    pub start_hex: String,
+    pub end_hex: String,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct KernelInfoRequest {
+    #[serde(default)]
+    pub pid: Option<u32>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct KernelInfoResponse {
+    pub pid: i32,
+    pub module_count: usize,
+    pub region_count: usize,
+    pub modules: Vec<KernelModuleDto>,
+    pub regions: Vec<KernelRangeDto>,
+    pub scan_regions: Vec<KernelRangeDto>,
+    pub scan_region_count: usize,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct KernelMemReadRequest {
+    #[serde(default)]
+    pub pid: Option<u32>,
+    pub addr_hex: String,
+    pub len: usize,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct KernelMemReadResponse {
+    pub pid: i32,
+    pub addr_hex: String,
+    pub len: usize,
+    pub bytes_read: usize,
+    pub hex: String,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct KernelMemWriteRequest {
+    #[serde(default)]
+    pub pid: Option<u32>,
+    pub addr_hex: String,
+    pub hex_bytes: String,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct KernelMemWriteResponse {
+    pub pid: i32,
+    pub addr_hex: String,
+    pub written: usize,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct KernelReadStringRequest {
+    #[serde(default)]
+    pub pid: Option<u32>,
+    pub addr_hex: String,
+    #[serde(default)]
+    pub max_len: Option<usize>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct KernelReadStringResponse {
+    pub pid: i32,
+    pub addr_hex: String,
+    pub value: String,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct KernelTouchInitRequest {
+    pub touch_slots: i32,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct KernelTouchInitResponse {
+    pub status: i32,
+    pub slots: i32,
+    pub position_x: i32,
+    pub position_y: i32,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct KernelTouchEventRequest {
+    /// down, move or up.
+    pub action: String,
+    pub slot: i32,
+    #[serde(default)]
+    pub x: Option<i32>,
+    #[serde(default)]
+    pub y: Option<i32>,
+    #[serde(default)]
+    pub screen_width: Option<i32>,
+    #[serde(default)]
+    pub screen_height: Option<i32>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct KernelTouchEventResponse {
+    pub sent: bool,
+    pub slot: i32,
+    pub mapped_x: Option<i32>,
+    pub mapped_y: Option<i32>,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct KernelGyroReportRequest {
+    #[serde(default)]
+    pub pid: Option<u32>,
+    pub x: i32,
+    pub y: i32,
+    pub z: i32,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct KernelGnssReportRequest {
+    #[serde(default)]
+    pub pid: Option<u32>,
+    pub latitude_e7: i32,
+    pub longitude_e7: i32,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct KernelOpStatusResponse {
+    pub op: String,
+    pub status: i32,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct KernelBpPointDto {
+    pub hit_addr_hex: String,
+    pub bt: i32,
+    pub bl: i32,
+    pub bs: i32,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct KernelBpSetRequest {
+    #[serde(default)]
+    pub pid: Option<u32>,
+    /// hwbp, ptebp or stepbp.
+    pub kind: String,
+    pub points: Vec<KernelBpPointDto>,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct KernelBpRemoveRequest {
+    /// hwbp, ptebp or stepbp.
+    pub kind: String,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct KernelBpStatusResponse {
+    pub op: String,
+    pub kind: String,
+    pub status: i32,
+    pub point_count: usize,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct KernelMonitorRequest {
+    #[serde(default)]
+    pub tgid: Option<i32>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct KernelMonitorResponse {
+    pub op: String,
+    pub tgid: i32,
+    pub status: i32,
+    pub sent: bool,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct KernelEnvRequest {
+    #[serde(default)]
+    pub pid: Option<u32>,
+    pub thread_name: String,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct KernelEnvResponse {
+    pub status: i32,
+    pub thread_name: String,
+    pub tpidr_el0_hex: String,
+    pub pacga_lo_hex: String,
+    pub pacga_hi_hex: String,
+    pub tls_status: i32,
+    pub pacga_status: i32,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct KernelNullResponse {
+    pub ok: bool,
+}

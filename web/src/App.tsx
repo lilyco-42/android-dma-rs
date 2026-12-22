@@ -28,6 +28,8 @@ import type {
   HealthResponse,
   HeapsResponse,
   I18nBundle,
+  KernelInfoResponse,
+  KernelStatusResponse,
   MapsResponse,
   ModuleResolveResponse,
   PointerScanResponse,
@@ -123,6 +125,29 @@ export function App() {
   const [timeScale, setTimeScale] = useState("2.0");
   const [hookVa, setHookVa] = useState("0x70a012345678");
   const [hookPlan, setHookPlan] = useState<TimeHookPlanResponse | null>(null);
+
+  // Kernel (LSDriver) state
+  const [kernelStatus, setKernelStatus] = useState<KernelStatusResponse | null>(null);
+  const [kernelInfo, setKernelInfo] = useState<KernelInfoResponse | null>(null);
+  const [kernelResult, setKernelResult] = useState("");
+  const [kernelAddr, setKernelAddr] = useState("0x0");
+  const [kernelLen, setKernelLen] = useState("64");
+  const [kernelHex, setKernelHex] = useState("00 00 00 00");
+  const [kernelThread, setKernelThread] = useState("main");
+  const [kernelSlots, setKernelSlots] = useState("2");
+  const [kernelTouchSlot, setKernelTouchSlot] = useState("0");
+  const [kernelX, setKernelX] = useState("540");
+  const [kernelY, setKernelY] = useState("1200");
+  const [kernelScreenW, setKernelScreenW] = useState("1080");
+  const [kernelScreenH, setKernelScreenH] = useState("2400");
+  const [kernelGyroX, setKernelGyroX] = useState("0");
+  const [kernelGyroY, setKernelGyroY] = useState("0");
+  const [kernelGyroZ, setKernelGyroZ] = useState("1000");
+  const [kernelLat, setKernelLat] = useState("399123456");
+  const [kernelLon, setKernelLon] = useState("1161234567");
+  const [kernelBpJson, setKernelBpJson] = useState(
+    '[{"hit_addr_hex":"0x70000000","bt":4,"bl":4,"bs":2}]',
+  );
 
   const lang = prefs.language;
   const mode = prefs.mode;
@@ -491,6 +516,168 @@ export function App() {
     }
   }, [allowTier, tierConfirmed, scriptText, t]);
 
+  const getKernelPid = useCallback(
+    () => Number(pidInput || health?.pid || 0),
+    [pidInput, health],
+  );
+
+  const runKernelPost = useCallback(async (url: string, body?: unknown) => {
+    setLoading(true);
+    try {
+      const res = await apiJson<unknown>(url, {
+        method: "POST",
+        body: body === undefined ? undefined : JSON.stringify(body),
+      });
+      setKernelResult(JSON.stringify(res, null, 2));
+      return res;
+    } catch (err) {
+      toast.error((err as Error).message);
+      return null;
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  const refreshKernelStatus = useCallback(async () => {
+    try {
+      const res = await apiJson<KernelStatusResponse>("/api/kernel/status");
+      setKernelStatus(res);
+    } catch {
+      // ignored
+    }
+  }, []);
+
+  const runKernelOpen = useCallback(async () => {
+    const res = await runKernelPost("/api/kernel/open", {
+      pid: getKernelPid() || undefined,
+      touch_slots: Number(kernelSlots) || 0,
+      connect_timeout_ms: 8000,
+      request_timeout_ms: 10000,
+    });
+    if (res) await refreshKernelStatus();
+  }, [runKernelPost, getKernelPid, kernelSlots, refreshKernelStatus]);
+
+  const runKernelClose = useCallback(async () => {
+    await runKernelPost("/api/kernel/close");
+    await refreshKernelStatus();
+  }, [runKernelPost, refreshKernelStatus]);
+
+  const runKernelInfo = useCallback(async () => {
+    setLoading(true);
+    try {
+      const res = await apiJson<KernelInfoResponse>("/api/kernel/info", {
+        method: "POST",
+        body: JSON.stringify({ pid: getKernelPid() || undefined }),
+      });
+      setKernelInfo(res);
+      setKernelResult(JSON.stringify(res, null, 2));
+      await refreshKernelStatus();
+    } catch (err) {
+      toast.error((err as Error).message);
+    } finally {
+      setLoading(false);
+    }
+  }, [getKernelPid, refreshKernelStatus]);
+
+  const runKernelRead = useCallback(async () => {
+    await runKernelPost("/api/kernel/mem/read", {
+      pid: getKernelPid() || undefined,
+      addr_hex: kernelAddr.trim(),
+      len: Number(kernelLen) || 1,
+    });
+  }, [runKernelPost, getKernelPid, kernelAddr, kernelLen]);
+
+  const runKernelWrite = useCallback(async () => {
+    await runKernelPost("/api/kernel/mem/write", {
+      pid: getKernelPid() || undefined,
+      addr_hex: kernelAddr.trim(),
+      hex_bytes: kernelHex.trim(),
+    });
+  }, [runKernelPost, getKernelPid, kernelAddr, kernelHex]);
+
+  const runKernelTouchInit = useCallback(async () => {
+    await runKernelPost("/api/kernel/touch/init", {
+      touch_slots: Number(kernelSlots) || 1,
+    });
+    await refreshKernelStatus();
+  }, [runKernelPost, kernelSlots, refreshKernelStatus]);
+
+  const runKernelTouch = useCallback(
+    async (action: "down" | "up") => {
+      if (action === "up") {
+        await runKernelPost("/api/kernel/touch/event", {
+          action,
+          slot: Number(kernelTouchSlot) || 0,
+        });
+      } else {
+        await runKernelPost("/api/kernel/touch/event", {
+          action,
+          slot: Number(kernelTouchSlot) || 0,
+          x: Number(kernelX) || 0,
+          y: Number(kernelY) || 0,
+          screen_width: Number(kernelScreenW) || 1,
+          screen_height: Number(kernelScreenH) || 1,
+        });
+      }
+    },
+    [runKernelPost, kernelTouchSlot, kernelX, kernelY, kernelScreenW, kernelScreenH],
+  );
+
+  const runKernelGyro = useCallback(async () => {
+    await runKernelPost("/api/kernel/gyro/report", {
+      pid: getKernelPid() || undefined,
+      x: Number(kernelGyroX) || 0,
+      y: Number(kernelGyroY) || 0,
+      z: Number(kernelGyroZ) || 0,
+    });
+  }, [runKernelPost, getKernelPid, kernelGyroX, kernelGyroY, kernelGyroZ]);
+
+  const runKernelGnss = useCallback(async () => {
+    await runKernelPost("/api/kernel/gnss/report", {
+      pid: getKernelPid() || undefined,
+      latitude_e7: Number(kernelLat) || 0,
+      longitude_e7: Number(kernelLon) || 0,
+    });
+  }, [runKernelPost, getKernelPid, kernelLat, kernelLon]);
+
+  const runKernelBp = useCallback(
+    async (action: "set" | "remove" | "snapshot") => {
+      if (action === "set") {
+        let points: unknown;
+        try {
+          points = JSON.parse(kernelBpJson);
+        } catch (err) {
+          toast.error(`Invalid breakpoints JSON: ${(err as Error).message}`);
+          return;
+        }
+        await runKernelPost("/api/kernel/bp/set", {
+          pid: getKernelPid() || undefined,
+          kind: "hwbp",
+          points,
+        });
+      } else {
+        await runKernelPost(`/api/kernel/bp/${action}`, action === "remove" ? { kind: "hwbp" } : {});
+      }
+    },
+    [runKernelPost, getKernelPid, kernelBpJson],
+  );
+
+  const runKernelMonitor = useCallback(
+    async (kind: "syscall" | "cntvct", action: "start" | "stop") => {
+      await runKernelPost(`/api/kernel/${kind}/${action}`, {
+        tgid: getKernelPid() || undefined,
+      });
+    },
+    [runKernelPost, getKernelPid],
+  );
+
+  const runKernelEnv = useCallback(async () => {
+    await runKernelPost("/api/kernel/env", {
+      pid: getKernelPid() || undefined,
+      thread_name: kernelThread.trim(),
+    });
+  }, [runKernelPost, getKernelPid, kernelThread]);
+
   const runHookPlan = useCallback(async () => {
     setLoading(true);
     try {
@@ -513,8 +700,9 @@ export function App() {
     if (tab === "overview") void refreshOverview();
     else if (tab === "maps") void runMaps();
     else if (tab === "scan") void runScan();
+    else if (tab === "kernel") void runKernelInfo();
     else void runScriptCheck();
-  }, [tab, refreshOverview, runMaps, runScan, runScriptCheck]);
+  }, [tab, refreshOverview, runMaps, runScan, runKernelInfo, runScriptCheck]);
 
   const cycleLang = useCallback(() => {
     const next = prefs.locale === "auto" ? "zh" : prefs.locale === "zh" ? "en" : "auto";
@@ -590,6 +778,13 @@ export function App() {
         run: () => setTab("script"),
       },
       {
+        id: "nav-kernel",
+        label: t("nav_kernel"),
+        group: "Navigation",
+        icon: <Cpu size={16} />,
+        run: () => setTab("kernel"),
+      },
+      {
         id: "open-scalar",
         label: t("scalar_link"),
         group: "API Docs",
@@ -646,13 +841,14 @@ export function App() {
           </div>
 
           {/* Responsive Grid Navigation — Zero Horizontal Scroll */}
-          <nav aria-label="Main" className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+          <nav aria-label="Main" className="grid grid-cols-2 sm:grid-cols-5 gap-2">
             {(
               [
                 ["overview", t("nav_overview"), ShieldCheck],
                 ["maps", t("nav_maps"), Layers],
                 ["scan", t("nav_scan"), Search],
                 ["script", t("nav_script"), FileCode2],
+                ["kernel", t("nav_kernel"), Cpu],
               ] as const
             ).map(([id, label, Icon]) => (
               <button
@@ -1410,6 +1606,160 @@ export function App() {
                   </pre>
                 )}
               </div>
+            </section>
+          )}
+
+          {tab === "kernel" && (
+            <section className="space-y-4">
+              <div className="rounded-xl border border-border bg-card p-4 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="text-sm font-semibold">{t("kernel_title")}</div>
+                  <div className="text-xs font-mono text-muted-foreground">
+                    {kernelStatus?.open
+                      ? `open · pid=${kernelStatus.pid ?? "?"} · touch=${String(kernelStatus.touch_initialized)} · gyro=${String(kernelStatus.gyro_initialized)} · gnss=${String(kernelStatus.gnss_initialized)}`
+                      : "closed"}
+                  </div>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  <label className="flex flex-col gap-1 text-sm">
+                    <span>{t("label_pid")}</span>
+                    <input
+                      type="number"
+                      value={pidInput}
+                      onChange={(e) => setPidInput(e.target.value)}
+                      className="min-h-11 px-3 rounded-lg border border-input bg-background text-base"
+                    />
+                  </label>
+                  <label className="flex flex-col gap-1 text-sm">
+                    <span>{t("label_kernel_slots")}</span>
+                    <input
+                      type="number"
+                      value={kernelSlots}
+                      onChange={(e) => setKernelSlots(e.target.value)}
+                      className="min-h-11 px-3 rounded-lg border border-input bg-background text-base"
+                    />
+                  </label>
+                  <div className="flex flex-wrap items-end gap-2">
+                    <button type="button" onClick={() => void runKernelOpen()} disabled={loading} className="min-h-11 px-3 rounded-lg bg-primary text-primary-foreground text-sm font-medium">
+                      {t("kernel_open")}
+                    </button>
+                    <button type="button" onClick={() => void runKernelInfo()} disabled={loading} className="min-h-11 px-3 rounded-lg border border-border bg-secondary text-secondary-foreground text-sm font-medium">
+                      {t("kernel_info")}
+                    </button>
+                    <button type="button" onClick={() => void runKernelClose()} disabled={loading} className="min-h-11 px-3 rounded-lg border border-border bg-card text-sm font-medium">
+                      {t("kernel_close")}
+                    </button>
+                  </div>
+                </div>
+                {kernelInfo && (
+                  <div className="text-xs text-muted-foreground">
+                    PID {kernelInfo.pid}: {kernelInfo.module_count} modules,{" "}
+                    {kernelInfo.region_count} regions, {kernelInfo.scan_region_count} scan regions
+                  </div>
+                )}
+              </div>
+
+              <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+                <div className="rounded-xl border border-border bg-card p-4 space-y-3">
+                  <div className="text-sm font-semibold">Kernel Memory R/W</div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    <label className="flex flex-col gap-1 text-sm">
+                      <span>{t("label_kernel_addr")}</span>
+                      <input type="text" value={kernelAddr} onChange={(e) => setKernelAddr(e.target.value)} className="min-h-11 px-3 rounded-lg border border-input bg-background text-base font-mono" />
+                    </label>
+                    <label className="flex flex-col gap-1 text-sm">
+                      <span>{t("label_kernel_len")}</span>
+                      <input type="number" value={kernelLen} onChange={(e) => setKernelLen(e.target.value)} className="min-h-11 px-3 rounded-lg border border-input bg-background text-base" />
+                    </label>
+                  </div>
+                  <div className="flex flex-wrap gap-2">
+                    <button type="button" onClick={() => void runKernelRead()} disabled={loading} className="min-h-11 px-3 rounded-lg bg-primary text-primary-foreground text-sm font-medium">{t("kernel_read")}</button>
+                    <button type="button" onClick={() => void runKernelWrite()} disabled={loading} className="min-h-11 px-3 rounded-lg bg-primary text-primary-foreground text-sm font-medium">{t("kernel_write")}</button>
+                  </div>
+                  <label className="flex flex-col gap-1 text-sm">
+                    <span>{t("label_kernel_hex")}</span>
+                    <input type="text" value={kernelHex} onChange={(e) => setKernelHex(e.target.value)} className="min-h-11 px-3 rounded-lg border border-input bg-background text-base font-mono" />
+                  </label>
+                </div>
+
+                <div className="rounded-xl border border-border bg-card p-4 space-y-3">
+                  <div className="text-sm font-semibold">Virtual Touch</div>
+                  <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+                    {[
+                      [t("label_kernel_touch_slot"), kernelTouchSlot, setKernelTouchSlot],
+                      [t("label_kernel_touch_x"), kernelX, setKernelX],
+                      [t("label_kernel_touch_y"), kernelY, setKernelY],
+                      [t("label_kernel_screen_w"), kernelScreenW, setKernelScreenW],
+                      [t("label_kernel_screen_h"), kernelScreenH, setKernelScreenH],
+                    ].map(([label, value, setter], idx) => (
+                      <label key={idx} className="flex flex-col gap-1 text-xs">
+                        <span>{label as string}</span>
+                        <input
+                          type="number"
+                          value={value as string}
+                          onChange={(e) => (setter as (v: string) => void)(e.target.value)}
+                          className="min-h-11 px-2 rounded-lg border border-input bg-background text-base"
+                        />
+                      </label>
+                    ))}
+                  </div>
+                  <div className="flex flex-wrap gap-2">
+                    <button type="button" onClick={() => void runKernelTouchInit()} disabled={loading} className="min-h-11 px-3 rounded-lg border border-border bg-secondary text-secondary-foreground text-sm font-medium">{t("kernel_touch_init")}</button>
+                    <button type="button" onClick={() => void runKernelTouch("down")} disabled={loading} className="min-h-11 px-3 rounded-lg bg-primary text-primary-foreground text-sm font-medium">{t("kernel_touch_down")}</button>
+                    <button type="button" onClick={() => void runKernelTouch("up")} disabled={loading} className="min-h-11 px-3 rounded-lg border border-border bg-card text-sm font-medium">{t("kernel_touch_up")}</button>
+                  </div>
+                </div>
+
+                <div className="rounded-xl border border-border bg-card p-4 space-y-3">
+                  <div className="text-sm font-semibold">Virtual Sensors</div>
+                  <div className="grid grid-cols-3 gap-2">
+                    <label className="flex flex-col gap-1 text-xs"><span>Gyro X</span><input type="number" value={kernelGyroX} onChange={(e) => setKernelGyroX(e.target.value)} className="min-h-11 px-2 rounded-lg border border-input bg-background text-base" /></label>
+                    <label className="flex flex-col gap-1 text-xs"><span>Gyro Y</span><input type="number" value={kernelGyroY} onChange={(e) => setKernelGyroY(e.target.value)} className="min-h-11 px-2 rounded-lg border border-input bg-background text-base" /></label>
+                    <label className="flex flex-col gap-1 text-xs"><span>Gyro Z</span><input type="number" value={kernelGyroZ} onChange={(e) => setKernelGyroZ(e.target.value)} className="min-h-11 px-2 rounded-lg border border-input bg-background text-base" /></label>
+                  </div>
+                  <button type="button" onClick={() => void runKernelGyro()} disabled={loading} className="min-h-11 px-3 rounded-lg bg-primary text-primary-foreground text-sm font-medium">{t("kernel_gyro")}</button>
+                  <div className="grid grid-cols-2 gap-2">
+                    <label className="flex flex-col gap-1 text-xs"><span>Latitude e7</span><input type="text" value={kernelLat} onChange={(e) => setKernelLat(e.target.value)} className="min-h-11 px-2 rounded-lg border border-input bg-background text-base font-mono" /></label>
+                    <label className="flex flex-col gap-1 text-xs"><span>Longitude e7</span><input type="text" value={kernelLon} onChange={(e) => setKernelLon(e.target.value)} className="min-h-11 px-2 rounded-lg border border-input bg-background text-base font-mono" /></label>
+                  </div>
+                  <button type="button" onClick={() => void runKernelGnss()} disabled={loading} className="min-h-11 px-3 rounded-lg bg-primary text-primary-foreground text-sm font-medium">{t("kernel_gnss")}</button>
+                </div>
+
+                <div className="rounded-xl border border-border bg-card p-4 space-y-3">
+                  <div className="text-sm font-semibold">Breakpoints / Monitors / Env</div>
+                  <label className="flex flex-col gap-1 text-xs">
+                    <span>{t("label_kernel_bp_points")}</span>
+                    <textarea rows={2} value={kernelBpJson} onChange={(e) => setKernelBpJson(e.target.value)} className="p-2 rounded-lg border border-input bg-background font-mono text-xs" />
+                  </label>
+                  <div className="flex flex-wrap gap-2">
+                    <button type="button" onClick={() => void runKernelBp("set")} disabled={loading} className="min-h-11 px-3 rounded-lg bg-primary text-primary-foreground text-sm font-medium">{t("kernel_bp_set")}</button>
+                    <button type="button" onClick={() => void runKernelBp("remove")} disabled={loading} className="min-h-11 px-3 rounded-lg border border-border bg-card text-sm font-medium">{t("kernel_bp_remove")}</button>
+                    <button type="button" onClick={() => void runKernelBp("snapshot")} disabled={loading} className="min-h-11 px-3 rounded-lg border border-border bg-secondary text-secondary-foreground text-sm font-medium">{t("kernel_bp_snapshot")}</button>
+                  </div>
+                  <div className="flex flex-wrap gap-2">
+                    <button type="button" onClick={() => void runKernelMonitor("syscall", "start")} disabled={loading} className="min-h-11 px-2 rounded-lg border border-border bg-card text-xs font-medium">{t("kernel_monitor_start")}</button>
+                    <button type="button" onClick={() => void runKernelMonitor("syscall", "stop")} disabled={loading} className="min-h-11 px-2 rounded-lg border border-border bg-card text-xs font-medium">{t("kernel_monitor_stop")}</button>
+                    <button type="button" onClick={() => void runKernelMonitor("cntvct", "start")} disabled={loading} className="min-h-11 px-2 rounded-lg border border-border bg-card text-xs font-medium">{t("kernel_cntvct_start")}</button>
+                    <button type="button" onClick={() => void runKernelMonitor("cntvct", "stop")} disabled={loading} className="min-h-11 px-2 rounded-lg border border-border bg-card text-xs font-medium">{t("kernel_cntvct_stop")}</button>
+                  </div>
+                  <div className="flex flex-wrap items-end gap-2">
+                    <label className="flex flex-col gap-1 text-xs flex-1 min-w-32">
+                      <span>{t("label_kernel_thread")}</span>
+                      <input type="text" value={kernelThread} onChange={(e) => setKernelThread(e.target.value)} className="min-h-11 px-2 rounded-lg border border-input bg-background text-base font-mono" />
+                    </label>
+                    <button type="button" onClick={() => void runKernelEnv()} disabled={loading} className="min-h-11 px-3 rounded-lg bg-primary text-primary-foreground text-sm font-medium">{t("kernel_env")}</button>
+                  </div>
+                </div>
+              </div>
+
+              {kernelResult && (
+                <div className="rounded-xl border border-border bg-card p-4 space-y-2">
+                  <div className="text-sm font-semibold">{t("kernel_result")}</div>
+                  <pre className="p-3 rounded-lg bg-muted text-xs overflow-x-auto max-h-96">
+                    {kernelResult}
+                  </pre>
+                </div>
+              )}
             </section>
           )}
         </div>
