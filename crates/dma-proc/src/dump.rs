@@ -70,8 +70,14 @@ pub fn dump_module_to_file(
         .ok_or_else(|| {
             ProcError::InvalidArgument(format!("module `{module_name}` not found in process maps"))
         })?;
-    let total_size = module.size.saturating_add(module.bss_size) as usize;
-    dump_range_to_file(mem, module.base, total_size, output_path)
+    let span = module
+        .segments
+        .iter()
+        .map(|s| s.end)
+        .max()
+        .unwrap_or(module.end)
+        .saturating_sub(module.base);
+    dump_range_to_file(mem, module.base, span as usize, output_path)
 }
 
 #[cfg(test)]

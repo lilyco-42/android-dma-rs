@@ -13,8 +13,8 @@ Always start with **T0** read-only inspection and require explicit user confirma
 
 | Tier | Actions | Default AI Policy |
 |---|---|---|
-| **T0 (`ReadOnly`)** | `list`, `policy`, `maps`, `elf_offset`, `mem_read`, `script-check` | Auto-allowed |
-| **T1 (`Confirm`)** | `probe`, `scan-i32`, `scan-aob`, `scan/exact`, `scan/xor`, `scan/fuzzy/*`, `ptr-scan` | Ask user before running |
+| **T0 (`ReadOnly`)** | `list`, `policy`, `maps`, `module_resolve`, `scan_regions`, `target_find`, `elf_offset`, `mem_read`, `script-check` | Auto-allowed |
+| **T1 (`Confirm`)** | `probe`, `scan-i32`, `scan-aob`, `scan/exact`, `scan/xor`, `scan/fuzzy/*`, `ptr-scan`, `signature-create`, `signature-filter`, `signature-scan`, `signature-match` | Ask user before running |
 | **T2 (`Token`)** | `mem_write` / `write` | Explicit user authorization required |
 | **T3 (`NeverAuto`)** | `inject_so`, `time_hook_plan`, `LD_PRELOAD libdma_time_shim.so` | Never auto-execute; dry-run or plan only |
 
@@ -54,8 +54,8 @@ Endpoints (all request bodies enforce `deny_unknown_fields`):
 - `GET http://127.0.0.1:8742/openapi.json` — OpenAPI 3.1.0 machine-readable schema
 - `GET http://127.0.0.1:8742/scalar` — Interactive Scalar API Reference
 - `GET /api/health`, `GET /api/policy`, `GET /api/heaps`, `GET /api/i18n` (T0)
-- `POST /api/maps`, `POST /api/elf`, `POST /api/mem/read` (T0)
-- `POST /api/scan/exact`, `POST /api/scan/xor`, `POST /api/scan/fuzzy/{init,refine,undo}`, `POST /api/scan/pointer` (T1)
+- `POST /api/maps`, `POST /api/module/resolve`, `POST /api/scan/regions`, `POST /api/target/{find,select,attach}`, `GET /api/target/get`, `POST /api/elf`, `POST /api/mem/read` (T0)
+- `POST /api/scan/exact`, `POST /api/scan/xor`, `POST /api/scan/fuzzy/{init,refine,undo}`, `POST /api/scan/pointer`, `POST /api/signature/{create,filter,scan,match}` (T1)
 - `POST /api/script/check` (T0), `POST /api/script/run` (T0–T3 gated by `allow_tier`)
 - `POST /api/time-hook/plan` (T3)
 
@@ -69,6 +69,13 @@ android-dma-rs elf /system/lib64/libc.so 0x7000000000 clock_gettime
 android-dma-rs scan-i32 <PID> 100 32
 android-dma-rs scan-aob <PID> "48 8B ?? 10" 32
 android-dma-rs ptr-scan <PID> 0x7000001000 3 0x1000
+android-dma-rs target-find com.example.game
+android-dma-rs resolve <PID> libil2cpp.so 0 start
+android-dma-rs scan-regions <PID>
+android-dma-rs signature-create <PID> 0x7000001000 32 --file Signature.txt
+android-dma-rs signature-filter <PID> 0x7000001000 --file Signature.txt
+android-dma-rs signature-scan <PID> --file Signature.txt
+android-dma-rs signature-match <PID> "A0h A1h ?? A3h" 0
 android-dma-rs script-check examples/workflow.toml
 android-dma-rs script-run examples/workflow.toml --allow-tier T1
 ```

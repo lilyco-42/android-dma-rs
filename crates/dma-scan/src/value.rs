@@ -119,15 +119,22 @@ impl BytePattern {
         for tok in spec.split_ascii_whitespace() {
             if tok == "??" || tok == "?" {
                 bytes.push(None);
-            } else if tok.len() == 2 {
-                let b = u8::from_str_radix(tok, 16).map_err(|_| {
-                    ScanError::InvalidPattern(format!("invalid hex byte token: {tok}"))
-                })?;
-                bytes.push(Some(b));
             } else {
-                return Err(ScanError::InvalidPattern(format!(
-                    "expected 2-char hex byte or '??', got: {tok}"
-                )));
+                // Accept both `A0` and Linux-tool style `A0h` / `a0h`.
+                let hex = tok
+                    .strip_suffix('h')
+                    .or_else(|| tok.strip_suffix('H'))
+                    .unwrap_or(tok);
+                if hex.len() == 1 || hex.len() == 2 {
+                    let b = u8::from_str_radix(hex, 16).map_err(|_| {
+                        ScanError::InvalidPattern(format!("invalid hex byte token: {tok}"))
+                    })?;
+                    bytes.push(Some(b));
+                } else {
+                    return Err(ScanError::InvalidPattern(format!(
+                        "expected 2-char hex byte or '??', got: {tok}"
+                    )));
+                }
             }
         }
         if bytes.is_empty() {

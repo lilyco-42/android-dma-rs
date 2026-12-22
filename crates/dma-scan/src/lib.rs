@@ -9,6 +9,8 @@ pub mod encrypted;
 pub mod exact;
 pub mod fuzzy;
 pub mod pointer;
+pub(crate) mod scanbuf;
+pub mod signature;
 pub mod value;
 pub mod xor;
 
@@ -26,6 +28,8 @@ pub enum ScanError {
     NoSnapshot,
     #[error("serialization error: {0}")]
     Serde(#[from] serde_json::Error),
+    #[error("i/o error: {0}")]
+    Io(#[from] std::io::Error),
 }
 
 pub use encrypted::{
@@ -36,6 +40,12 @@ pub use exact::{scan_exact, ExactQuery, ScanHit};
 pub use fuzzy::{FuzzyCondition, FuzzySession};
 pub use pointer::{
     scan_pointer_chains, PointerChain, PointerMap, PointerScanConfig, PointerSnapshot,
+};
+pub use signature::{
+    append_signature_results, create_signature_from_memory, filter_signature_from_memory,
+    format_signature, read_signature_file_with_fallback, resolve_signature_path, scan_signature,
+    scan_signature_file, write_signature_file_with_fallback, SignatureFile, SignatureFilterResult,
+    SIG_DEFAULT_FILE, SIG_MAX_RANGE,
 };
 pub use value::{BytePattern, TypedValue, ValueType};
 pub use xor::{

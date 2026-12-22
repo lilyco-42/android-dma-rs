@@ -4,13 +4,16 @@ use crate::policy::{SecurityPolicy, SecurityTier};
 use crate::ScriptError;
 use dma_inject::{encode_aarch64_abs_jump, PtraceInjector, TimeScaleController};
 use dma_proc::{
+    collect_scan_regions,
     elf::{resolve_symbol_in_file, ElfLayout},
-    read_process_maps, summarize_modules, IoMode, LinuxProcessMemory, PointerWidth, ProcessMemory,
-    RegionFilter,
+    find_pid_by_package, read_process_maps, resolve_module_address, summarize_modules, IoMode,
+    LinuxProcessMemory, PointerWidth, ProcessMemory, RegionFilter,
 };
 use dma_scan::{
-    scan_exact, scan_pointer_chains, scan_xor_known_u32, ExactQuery, PointerMap, PointerScanConfig,
-    TypedValue,
+    create_signature_from_memory, filter_signature_from_memory, format_signature,
+    read_signature_file_with_fallback, scan_exact, scan_pointer_chains, scan_signature,
+    scan_signature_file, scan_xor_known_u32, write_signature_file_with_fallback, BytePattern,
+    ExactQuery, PointerMap, PointerScanConfig, TypedValue, SIG_DEFAULT_FILE, SIG_MAX_RANGE,
 };
 use serde::{Deserialize, Serialize};
 use std::fs::File;
@@ -81,6 +84,40 @@ pub enum StepAction {
         #[serde(default = "default_max_hits")]
         max_results: usize,
     },
+    ModuleResolve {
+        module_name: String,
+        segment_index: i32,
+        #[serde(default = "default_which")]
+        which: String,
+    },
+    ScanRegions,
+    TargetFind {
+        package_name: String,
+    },
+    SignatureCreate {
+        address: u64,
+        range: i32,
+        #[serde(default)]
+        file_name: Option<String>,
+    },
+    SignatureFilter {
+        address: u64,
+        #[serde(default)]
+        file_name: Option<String>,
+    },
+    SignatureScan {
+        #[serde(default)]
+        file_name: Option<String>,
+        #[serde(default = "default_max_hits")]
+        max_hits: usize,
+    },
+    SignatureMatch {
+        pattern: String,
+        #[serde(default)]
+        range_offset: i64,
+        #[serde(default = "default_max_hits")]
+        max_hits: usize,
+    },
     InjectSo {
         so_path: PathBuf,
         #[serde(default = "default_true")]
@@ -104,6 +141,9 @@ fn default_max_offset() -> u64 {
 fn default_true() -> bool {
     true
 }
+fn default_which() -> String {
+    "start".to_string()
+}
 
 impl StepAction {
     pub fn name(&self) -> &'static str {
@@ -115,6 +155,13 @@ impl StepAction {
             Self::ScanExact { .. } => "scan_exact",
             Self::ScanXor { .. } => "scan_xor",
             Self::PointerScan { .. } => "pointer_scan",
+            Self::ModuleResolve { .. } => "module_resolve",
+            Self::ScanRegions => "scan_regions",
+            Self::TargetFind { .. } => "target_find",
+            Self::SignatureCreate { .. } => "signature_create",
+            Self::SignatureFilter { .. } => "signature_filter",
+            Self::SignatureScan { .. } => "signature_scan",
+            Self::SignatureMatch { .. } => "signature_match",
             Self::InjectSo { .. } => "inject_so",
             Self::TimeHookPlan { .. } => "time_hook_plan",
         }
@@ -122,10 +169,19 @@ impl StepAction {
 
     pub fn required_tier(&self) -> SecurityTier {
         match self {
-            Self::Maps { .. } | Self::ElfOffset { .. } | Self::MemRead { .. } => SecurityTier::T0,
-            Self::ScanExact { .. } | Self::ScanXor { .. } | Self::PointerScan { .. } => {
-                SecurityTier::T1
-            }
+            Self::Maps { .. }
+            | Self::ElfOffset { .. }
+            | Self::MemRead { .. }
+            | Self::ModuleResolve { .. }
+            | Self::ScanRegions
+            | Self::TargetFind { .. } => SecurityTier::T0,
+            Self::ScanExact { .. }
+            | Self::ScanXor { .. }
+            | Self::PointerScan { .. }
+            | Self::SignatureCreate { .. }
+            | Self::SignatureFilter { .. }
+            | Self::SignatureScan { .. }
+            | Self::SignatureMatch { .. } => SecurityTier::T1,
             Self::MemWrite { .. } => SecurityTier::T2,
             Self::InjectSo { .. } | Self::TimeHookPlan { .. } => SecurityTier::T3,
         }
@@ -200,6 +256,23 @@ impl WorkflowScript {
                 }
                 StepAction::TimeHookPlan { scale, .. } => {
                     TimeScaleController::new(*scale)?;
+                }
+                StepAction::SignatureCreate { range, .. }
+                    if *range <= 0 || *range > SIG_MAX_RANGE =>
+                {
+                    return Err(ScriptError::Validation(format!(
+                        "signature range must be between 1 and {SIG_MAX_RANGE}"
+                    )));
+                }
+                StepAction::ModuleResolve { which, .. }
+                    if !matches!(which.to_ascii_lowercase().as_str(), "start" | "end") =>
+                {
+                    return Err(ScriptError::Validation(
+                        "module_resolve `which` must be start or end".into(),
+                    ));
+                }
+                StepAction::SignatureMatch { pattern, .. } => {
+                    BytePattern::parse(pattern)?;
                 }
                 _ => {}
             }
@@ -339,6 +412,112 @@ impl WorkflowScript {
                     let chains = scan_pointer_chains(&pmap, &target_regions, *target_addr, &cfg);
                     serde_json::json!({ "chains": chains })
                 }
+                StepAction::ModuleResolve {
+                    module_name,
+                    segment_index,
+                    which,
+                } => {
+                    let regions = read_process_maps(self.target_pid)?;
+                    let is_start = which.eq_ignore_ascii_case("start");
+                    let address =
+                        resolve_module_address(&regions, module_name, *segment_index, is_start)?;
+                    serde_json::json!({
+                        "module_name": module_name,
+                        "segment_index": segment_index,
+                        "which": which,
+                        "address": address,
+                        "address_hex": format!("{address:#X}"),
+                    })
+                }
+                StepAction::ScanRegions => {
+                    let regions = read_process_maps(self.target_pid)?;
+                    let selected = collect_scan_regions(&regions);
+                    serde_json::json!({
+                        "count": selected.len(),
+                        "regions": selected,
+                    })
+                }
+                StepAction::TargetFind { package_name } => {
+                    let pid = find_pid_by_package(package_name)?.ok_or_else(|| {
+                        ScriptError::Validation(format!("process `{package_name}` not found"))
+                    })?;
+                    serde_json::json!({ "package_name": package_name, "pid": pid })
+                }
+                StepAction::SignatureCreate {
+                    address,
+                    range,
+                    file_name,
+                } => {
+                    let sig = create_signature_from_memory(&mem, *address, *range)?;
+                    let file = file_name
+                        .clone()
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| SIG_DEFAULT_FILE.to_string());
+                    let resolved_file = write_signature_file_with_fallback(&file, &sig)?;
+                    serde_json::json!({
+                        "saved": true,
+                        "file": file,
+                        "resolved_file": resolved_file,
+                        "target_addr": address,
+                        "range": sig.range,
+                        "byte_len": sig.byte_len(),
+                        "signature": format_signature(&sig.signature),
+                    })
+                }
+                StepAction::SignatureFilter { address, file_name } => {
+                    let file = file_name
+                        .clone()
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| SIG_DEFAULT_FILE.to_string());
+                    let sig = read_signature_file_with_fallback(&file)?;
+                    let result = filter_signature_from_memory(&mem, *address, &sig)?;
+                    let resolved_file =
+                        write_signature_file_with_fallback(&file, &result.signature_file)?;
+                    serde_json::json!({
+                        "success": result.success,
+                        "changed_count": result.changed_count,
+                        "total_count": result.total_count,
+                        "old_signature": result.old_signature,
+                        "new_signature": result.new_signature,
+                        "file": file,
+                        "resolved_file": resolved_file,
+                    })
+                }
+                StepAction::SignatureScan {
+                    file_name,
+                    max_hits,
+                } => {
+                    let file = file_name
+                        .clone()
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| SIG_DEFAULT_FILE.to_string());
+                    let sig = read_signature_file_with_fallback(&file)?;
+                    let regions = read_process_maps(self.target_pid)?;
+                    let target = collect_scan_regions(&regions);
+                    let hits = scan_signature_file(&mem, &target, &sig, *max_hits)?;
+                    serde_json::json!({
+                        "file": file,
+                        "range_offset": sig.range,
+                        "count": hits.len(),
+                        "matches": hits,
+                    })
+                }
+                StepAction::SignatureMatch {
+                    pattern,
+                    range_offset,
+                    max_hits,
+                } => {
+                    let parsed = BytePattern::parse(pattern)?;
+                    let regions = read_process_maps(self.target_pid)?;
+                    let target = collect_scan_regions(&regions);
+                    let hits = scan_signature(&mem, &target, &parsed, *range_offset, *max_hits)?;
+                    serde_json::json!({
+                        "pattern": pattern,
+                        "range_offset": range_offset,
+                        "count": hits.len(),
+                        "matches": hits,
+                    })
+                }
                 StepAction::InjectSo { so_path, dry_run } => {
                     let res = PtraceInjector::inject_so(self.target_pid, so_path, *dry_run)?;
                     serde_json::to_value(res).unwrap_or_default()
@@ -436,5 +615,58 @@ hex_bytes = "90 90"
         assert_eq!(script.required_tier(), SecurityTier::T2);
         let err = script.execute(&SecurityPolicy::default()).unwrap_err();
         assert!(matches!(err, ScriptError::PolicyDenied { .. }));
+    }
+
+    #[test]
+    fn runs_scan_regions_and_validates_parity_actions() {
+        let pid = std::process::id();
+        let src = format!(
+            r#"
+version = 1
+target_pid = {pid}
+[[step]]
+action = "scan_regions"
+"#
+        );
+        let script = WorkflowScript::parse_str(&src).unwrap();
+        let report = script.execute(&SecurityPolicy::default()).unwrap();
+        assert_eq!(report.outcomes[0].action, "scan_regions");
+        assert!(report.outcomes[0].data["count"].as_u64().unwrap() > 0);
+
+        let bad_range = format!(
+            r#"
+version = 1
+target_pid = {pid}
+[[step]]
+action = "signature_create"
+address = 4096
+range = 0
+"#
+        );
+        assert!(WorkflowScript::parse_str(&bad_range).is_err());
+
+        let bad_which = format!(
+            r#"
+version = 1
+target_pid = {pid}
+[[step]]
+action = "module_resolve"
+module_name = "libc.so"
+segment_index = 0
+which = "middle"
+"#
+        );
+        assert!(WorkflowScript::parse_str(&bad_which).is_err());
+
+        let bad_pattern = format!(
+            r#"
+version = 1
+target_pid = {pid}
+[[step]]
+action = "signature_match"
+pattern = "ZZ"
+"#
+        );
+        assert!(WorkflowScript::parse_str(&bad_pattern).is_err());
     }
 }

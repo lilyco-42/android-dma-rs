@@ -2,13 +2,16 @@ use android_dma_rs::{list_heaps, probe_owned_buffer, DEFAULT_HEAP_ROOT};
 use clap::{Parser, Subcommand};
 use dma_inject::query_hw_debug_caps;
 use dma_proc::{
-    disassemble_aarch64, dump_module_to_file, dump_range_to_file,
+    collect_scan_regions, disassemble_aarch64, dump_module_to_file, dump_range_to_file,
     elf::{resolve_symbol_in_file, ElfLayout},
-    find_rwx_pseudo_modules, read_process_maps, summarize_modules, IoMode, LinuxProcessMemory,
-    PointerWidth, ProcessMemory, RegionFilter,
+    find_pid_by_package, find_rwx_pseudo_modules, read_process_maps, resolve_module_address,
+    summarize_modules, IoMode, LinuxProcessMemory, PointerWidth, ProcessMemory, RegionFilter,
 };
 use dma_scan::{
-    scan_exact, scan_pointer_chains, ExactQuery, PointerMap, PointerScanConfig, TypedValue,
+    create_signature_from_memory, filter_signature_from_memory, format_signature,
+    read_signature_file_with_fallback, scan_exact, scan_pointer_chains, scan_signature,
+    scan_signature_file, write_signature_file_with_fallback, BytePattern, ExactQuery, PointerMap,
+    PointerScanConfig, TypedValue,
 };
 use dma_script::{
     inspect_capabilities, script::decode_hex_bytes, SecurityPolicy, SecurityTier, WorkflowScript,
@@ -134,6 +137,51 @@ enum Commands {
     },
     /// Query ARM64 hardware breakpoint (BRP) and watchpoint (WRP) slot counts via ptrace (T1).
     HwdbgCaps { pid: u32 },
+    /// Find a process PID by `/proc/<pid>/cmdline` package/process name (T0).
+    TargetFind { package_name: String },
+    /// Resolve a normalized module segment start/end address by module name and index (T0).
+    Resolve {
+        pid: u32,
+        module_name: String,
+        segment_index: i32,
+        /// `start` or `end`.
+        #[arg(default_value = "start")]
+        which: String,
+    },
+    /// Show the Android scan-region policy applied to `/proc/<pid>/maps` (T0).
+    ScanRegions { pid: u32 },
+    /// Create a centered memory signature file compatible with the Linux Signature.txt format (T1).
+    SignatureCreate {
+        pid: u32,
+        addr_hex: String,
+        range: i32,
+        #[arg(long, default_value = "Signature.txt")]
+        file: String,
+    },
+    /// Re-read a signature window and wildcard changed bytes, updating the signature file (T1).
+    SignatureFilter {
+        pid: u32,
+        addr_hex: String,
+        #[arg(long, default_value = "Signature.txt")]
+        file: String,
+    },
+    /// Scan memory using a saved signature file, appending results like the Linux tool (T1).
+    SignatureScan {
+        pid: u32,
+        #[arg(long, default_value = "Signature.txt")]
+        file: String,
+        #[arg(default_value_t = 256)]
+        max_hits: usize,
+    },
+    /// Scan memory with an inline AOB/`XXh`/`??` signature plus range offset (T1).
+    SignatureMatch {
+        pid: u32,
+        pattern: String,
+        #[arg(default_value_t = 0)]
+        range_offset: i64,
+        #[arg(default_value_t = 256)]
+        max_hits: usize,
+    },
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -215,8 +263,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             max_hits,
         } => {
             let regions = read_process_maps(pid)?;
-            let filter = RegionFilter::readable_writable();
-            let target: Vec<_> = regions.into_iter().filter(|r| filter.matches(r)).collect();
+            let target = collect_scan_regions(&regions);
             let mem = LinuxProcessMemory::open_auto(pid);
             let hits = scan_exact(
                 &mem,
@@ -235,12 +282,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             max_hits,
         } => {
             let regions = read_process_maps(pid)?;
-            let filter = RegionFilter {
-                readable_only: true,
-                exclude_special: true,
-                ..RegionFilter::default()
-            };
-            let target: Vec<_> = regions.into_iter().filter(|r| filter.matches(r)).collect();
+            let target = collect_scan_regions(&regions);
             let mem = LinuxProcessMemory::open_auto(pid);
             let hits = scan_exact(&mem, &target, &ExactQuery::Pattern { pattern }, max_hits)?;
             print_json(&hits)
@@ -254,8 +296,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let target = parse_hex_u64(&target_hex)?;
             let max_offset = parse_hex_u64(&max_offset_hex)?;
             let regions = read_process_maps(pid)?;
-            let filter = RegionFilter::readable_writable();
-            let rw_regions: Vec<_> = regions.into_iter().filter(|r| filter.matches(r)).collect();
+            let rw_regions = collect_scan_regions(&regions);
             let mem = LinuxProcessMemory::open_auto(pid);
             let pmap = PointerMap::build(&mem, &rw_regions, PointerWidth::Bits64);
             let chains = scan_pointer_chains(
@@ -315,6 +356,122 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             print_json(&disassemble_aarch64(addr, &bytes.data, count))
         }
         Commands::HwdbgCaps { pid } => print_json(&query_hw_debug_caps(pid)?),
+        Commands::TargetFind { package_name } => {
+            let pid = find_pid_by_package(&package_name)?.ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!("process `{package_name}` not found"),
+                )
+            })?;
+            print_json(&serde_json::json!({ "package_name": package_name, "pid": pid }))
+        }
+        Commands::Resolve {
+            pid,
+            module_name,
+            segment_index,
+            which,
+        } => {
+            let is_start = match which.to_ascii_lowercase().as_str() {
+                "start" => true,
+                "end" => false,
+                _ => return Err("which must be `start` or `end`".into()),
+            };
+            let regions = read_process_maps(pid)?;
+            let address = resolve_module_address(&regions, &module_name, segment_index, is_start)?;
+            print_json(&serde_json::json!({
+                "pid": pid,
+                "module_name": module_name,
+                "segment_index": segment_index,
+                "which": which.to_ascii_lowercase(),
+                "address": address,
+                "address_hex": format!("{address:#X}"),
+            }))
+        }
+        Commands::ScanRegions { pid } => {
+            let regions = read_process_maps(pid)?;
+            let selected = collect_scan_regions(&regions);
+            print_json(
+                &serde_json::json!({ "pid": pid, "count": selected.len(), "regions": selected }),
+            )
+        }
+        Commands::SignatureCreate {
+            pid,
+            addr_hex,
+            range,
+            file,
+        } => {
+            let addr = parse_hex_u64(&addr_hex)?;
+            let mem = LinuxProcessMemory::open_auto(pid);
+            let sig = create_signature_from_memory(&mem, addr, range)?;
+            let resolved_file = write_signature_file_with_fallback(&file, &sig)?;
+            print_json(&serde_json::json!({
+                "saved": true,
+                "file": file,
+                "resolved_file": resolved_file,
+                "target_addr_hex": format!("{addr:#X}"),
+                "range": sig.range,
+                "byte_len": sig.byte_len(),
+                "signature": format_signature(&sig.signature),
+            }))
+        }
+        Commands::SignatureFilter {
+            pid,
+            addr_hex,
+            file,
+        } => {
+            let addr = parse_hex_u64(&addr_hex)?;
+            let sig = read_signature_file_with_fallback(&file)?;
+            let mem = LinuxProcessMemory::open_auto(pid);
+            let result = filter_signature_from_memory(&mem, addr, &sig)?;
+            let resolved_file = write_signature_file_with_fallback(&file, &result.signature_file)?;
+            print_json(&serde_json::json!({
+                "success": result.success,
+                "changed_count": result.changed_count,
+                "total_count": result.total_count,
+                "old_signature": result.old_signature,
+                "new_signature": result.new_signature,
+                "file": file,
+                "resolved_file": resolved_file,
+            }))
+        }
+        Commands::SignatureScan {
+            pid,
+            file,
+            max_hits,
+        } => {
+            let sig = read_signature_file_with_fallback(&file)?;
+            let regions = read_process_maps(pid)?;
+            let target = collect_scan_regions(&regions);
+            let mem = LinuxProcessMemory::open_auto(pid);
+            let hits = scan_signature_file(&mem, &target, &sig, max_hits)?;
+            let append_path = dma_scan::resolve_signature_path(&file);
+            let _ = dma_scan::append_signature_results(std::path::Path::new(&append_path), &hits);
+            print_json(&serde_json::json!({
+                "file": file,
+                "resolved_file": append_path,
+                "range_offset": sig.range,
+                "count": hits.len(),
+                "matches": hits,
+            }))
+        }
+        Commands::SignatureMatch {
+            pid,
+            pattern,
+            range_offset,
+            max_hits,
+        } => {
+            let parsed = BytePattern::parse(&pattern)?;
+            let regions = read_process_maps(pid)?;
+            let target = collect_scan_regions(&regions);
+            let mem = LinuxProcessMemory::open_auto(pid);
+            let hits = scan_signature(&mem, &target, &parsed, range_offset, max_hits)?;
+            print_json(&serde_json::json!({
+                "pattern": pattern,
+                "range_offset": range_offset,
+                "count": hits.len(),
+                "matches": hits,
+            }))
+        }
     }
 }
 

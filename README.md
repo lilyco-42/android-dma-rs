@@ -62,6 +62,13 @@ android-dma-rs elf /system/lib64/libc.so 0x7000000000 clock_gettime  # T0: ELF l
 android-dma-rs scan-i32 <PID> 100 32                        # T1: 精确 i32 扫描
 android-dma-rs scan-aob <PID> "48 8B ?? 10" 32              # T1: 通配符 AOB 扫描
 android-dma-rs ptr-scan <PID> 0x7000001000 3 0x1000         # T1: 多级指针链反向扫描
+android-dma-rs target-find com.example.game                 # T0: 按包名/进程名查找 PID
+android-dma-rs resolve <PID> libil2cpp.so 0 start           # T0: 归一化模块段地址解析
+android-dma-rs scan-regions <PID>                           # T0: Android 扫描区域策略预览
+android-dma-rs signature-create <PID> 0x7000001000 32 --file Signature.txt   # T1: 生成特征码
+android-dma-rs signature-filter <PID> 0x7000001000 --file Signature.txt      # T1: 变化字节置 ??
+android-dma-rs signature-scan <PID> --file Signature.txt                      # T1: 按特征码文件扫描
+android-dma-rs signature-match <PID> "A0h A1h ?? A3h" 0                       # T1: 内联特征码匹配
 android-dma-rs script-check examples/workflow.toml          # T0: 静态校验与定级
 android-dma-rs script-run examples/workflow.toml --allow-tier T1
 ```
@@ -81,12 +88,13 @@ android-dma-rs script-run examples/workflow.toml --allow-tier T1
 
 | 平台 / 产物 | 测试状态 | 说明 |
 |---|---|---|
-| Linux `x86_64` (CLI / Server / Web) | **已实测** | 30 项单测、Clippy 0 警告、Chromium 320/390/768/1440px 明暗双语零溢出、Fuzzy/ELF/Scalar 实测 |
+| Linux `x86_64` (CLI / Server / Web) | **已实测** | 39 项单测通过（1 项 ignored）、Clippy 0 警告、Web `tsc + vite build` 通过；Chromium 320/390/768/1440px 明暗双语零溢出、Fuzzy/ELF/Scalar 实测 |
 | Android 16 `aarch64` (ReferenceDevice 无线 ADB) | **已实测** | `policy`/`list`/`probe`/`maps`/`elf`/`scan-i32`/`LD_PRELOAD libdma_time_shim.so`/`android-dma-server` + APK 安装启动全通过 |
 | Windows / macOS / iOS / HarmonyOS | **未实测** | 依赖 Linux `/proc` 与 `dma-heap`，暂不面向非 Linux/Android 宿主 |
 
 ## 文档与许可
 
+- [`docs/parity-linux-android-arm64.md`](docs/parity-linux-android-arm64.md) — 与 Linux-android-arm64 的功能对齐矩阵及内核专属能力说明
 - [`docs/research.md`](docs/research.md) — Build-vs-buy 调研
 - [`docs/crate-ecosystem.md`](docs/crate-ecosystem.md) & [`docs/process-memory-crates.md`](docs/process-memory-crates.md) — crates.io 生态核验记录
 - License: `MIT OR Apache-2.0`（`vendor/dma-heap` 保留原 MIT 许可）。

@@ -3,6 +3,7 @@
 //! - Affine encoding solver (`encoded = a * x + b` across 3 known samples)
 //! - Multi-step change-correlation scanner for arbitrarily encrypted fields
 
+use crate::scanbuf::{aligned_offset, visit_region_chunks, CHUNK_SIZE};
 use crate::ScanError;
 use byteorder::{ByteOrder, LittleEndian};
 use dma_proc::{MemoryRegion, ProcessMemory};
@@ -36,33 +37,54 @@ pub fn scan_paired_checksum(
     if mate_offset == 0 {
         return Err(ScanError::InvalidParam("mate_offset must be > 0".into()));
     }
+    if max_hits == 0 {
+        return Ok(Vec::new());
+    }
+    let span = mate_offset + 4;
+    let overlap = span.saturating_sub(1);
+    if overlap >= CHUNK_SIZE {
+        return Err(ScanError::InvalidParam(format!(
+            "mate_offset {mate_offset} is too large for chunked scanning"
+        )));
+    }
     let mut hits = Vec::new();
-    for region in regions.iter().filter(|r| r.perms.read && !r.is_empty()) {
-        let Ok(buf) = mem.read_bytes(region.start, region.len() as usize) else {
-            continue;
-        };
-        let mut off = 0usize;
-        while off + mate_offset + 4 <= buf.len() {
-            let a = LittleEndian::read_u32(&buf[off..off + 4]);
-            let b = LittleEndian::read_u32(&buf[off + mate_offset..off + mate_offset + 4]);
-            let matched = match rule {
-                PairedRule::XorConst { constant } => a != 0 && (a ^ b) == constant,
-                PairedRule::SumConst { constant } => a != 0 && a.wrapping_add(b) == constant,
-                PairedRule::BitwiseNot => a != 0 && b == !a,
-                PairedRule::Negated => a != 0 && b == a.wrapping_neg(),
-            };
-            if matched {
-                hits.push(PairedMatch {
-                    primary_addr: region.start + off as u64,
-                    mate_addr: region.start + (off + mate_offset) as u64,
-                    primary_raw: a,
-                    mate_raw: b,
-                });
-                if hits.len() >= max_hits {
-                    return Ok(hits);
+    'regions: for region in regions.iter().filter(|r| r.perms.read && !r.is_empty()) {
+        let mut full = false;
+        visit_region_chunks(mem, region, overlap, |view| {
+            let mut off = aligned_offset(view, region, 4);
+            while off + span <= view.data.len() && off < view.start_limit {
+                if view.is_valid(off, span) {
+                    let a = LittleEndian::read_u32(&view.data[off..off + 4]);
+                    let b = LittleEndian::read_u32(
+                        &view.data[off + mate_offset..off + mate_offset + 4],
+                    );
+                    let matched = match rule {
+                        PairedRule::XorConst { constant } => a != 0 && (a ^ b) == constant,
+                        PairedRule::SumConst { constant } => {
+                            a != 0 && a.wrapping_add(b) == constant
+                        }
+                        PairedRule::BitwiseNot => a != 0 && b == !a,
+                        PairedRule::Negated => a != 0 && b == a.wrapping_neg(),
+                    };
+                    if matched {
+                        hits.push(PairedMatch {
+                            primary_addr: view.addr + off as u64,
+                            mate_addr: view.addr + (off + mate_offset) as u64,
+                            primary_raw: a,
+                            mate_raw: b,
+                        });
+                        if hits.len() >= max_hits {
+                            full = true;
+                            return false;
+                        }
+                    }
                 }
+                off += 4;
             }
-            off += 4;
+            true
+        });
+        if full {
+            break 'regions;
         }
     }
     Ok(hits)
@@ -159,18 +181,33 @@ impl CorrelationTracker {
     ) -> Result<Self, ScanError> {
         let mut addrs = Vec::new();
         let mut prev = Vec::new();
+        if max_slots == 0 {
+            return Ok(Self {
+                addrs,
+                prev,
+                matched_steps: Vec::new(),
+                total_steps: 0,
+            });
+        }
         'outer: for region in regions.iter().filter(|r| r.perms.read && !r.is_empty()) {
-            let Ok(buf) = mem.read_bytes(region.start, region.len() as usize) else {
-                continue;
-            };
-            let mut off = 0usize;
-            while off + 4 <= buf.len() {
-                addrs.push(region.start + off as u64);
-                prev.push(LittleEndian::read_u32(&buf[off..off + 4]));
-                if addrs.len() >= max_slots {
-                    break 'outer;
+            let mut full = false;
+            visit_region_chunks(mem, region, 3, |view| {
+                let mut off = aligned_offset(view, region, 4);
+                while off + 4 <= view.data.len() && off < view.start_limit {
+                    if view.is_valid(off, 4) {
+                        addrs.push(view.addr + off as u64);
+                        prev.push(LittleEndian::read_u32(&view.data[off..off + 4]));
+                        if addrs.len() >= max_slots {
+                            full = true;
+                            return false;
+                        }
+                    }
+                    off += 4;
                 }
-                off += 4;
+                true
+            });
+            if full {
+                break 'outer;
             }
         }
         let matched_steps = vec![0; addrs.len()];

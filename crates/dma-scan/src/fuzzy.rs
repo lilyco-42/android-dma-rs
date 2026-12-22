@@ -2,6 +2,7 @@
 //! supports unknown initial snapshot, increased/decreased/changed/unchanged,
 //! exact delta, range, tolerance filters, and undo history.
 
+use crate::scanbuf::{aligned_offset, visit_region_chunks};
 use crate::value::ValueType;
 use crate::ScanError;
 use dma_proc::{MemoryRegion, ProcessMemory};
@@ -66,22 +67,38 @@ impl FuzzySession {
         let width = value_type.size();
         let mut candidates = Vec::new();
 
+        if max_candidates == 0 {
+            return Ok(Self {
+                value_type,
+                align: step,
+                candidates,
+                history: Vec::new(),
+            });
+        }
         'outer: for region in regions.iter().filter(|r| r.perms.read && !r.is_empty()) {
-            let Ok(buf) = mem.read_bytes(region.start, region.len() as usize) else {
-                continue;
-            };
-            let mut off = 0usize;
-            while off + width <= buf.len() {
-                if let Some(val) = value_type.decode_f64(&buf[off..off + width]) {
-                    candidates.push(FuzzyEntry {
-                        addr: region.start + off as u64,
-                        value: val,
-                    });
-                    if candidates.len() >= max_candidates {
-                        break 'outer;
+            let mut full = false;
+            let overlap = width.saturating_sub(1);
+            visit_region_chunks(mem, region, overlap, |view| {
+                let mut off = aligned_offset(view, region, step);
+                while off + width <= view.data.len() && off < view.start_limit {
+                    if view.is_valid(off, width) {
+                        if let Some(val) = value_type.decode_f64(&view.data[off..off + width]) {
+                            candidates.push(FuzzyEntry {
+                                addr: view.addr + off as u64,
+                                value: val,
+                            });
+                            if candidates.len() >= max_candidates {
+                                full = true;
+                                return false;
+                            }
+                        }
                     }
+                    off += step;
                 }
-                off += step;
+                true
+            });
+            if full {
+                break 'outer;
             }
         }
 

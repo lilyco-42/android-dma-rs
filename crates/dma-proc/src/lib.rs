@@ -8,6 +8,7 @@ pub mod dump;
 pub mod elf;
 pub mod io;
 pub mod maps;
+pub mod target;
 
 use std::path::PathBuf;
 use thiserror::Error;
@@ -54,6 +55,8 @@ pub use io::{
     BufferMemory, FaultTolerantRead, IoMode, LinuxProcessMemory, PointerWidth, ProcessMemory,
 };
 pub use maps::{
-    find_rwx_pseudo_modules, parse_maps, read_process_maps, summarize_modules, MemoryRegion,
-    ModuleSummary, Permissions, RegionFilter, RegionKind,
+    align_scan_regions, collect_scan_regions, find_rwx_pseudo_modules, parse_maps,
+    read_process_maps, resolve_module_address, rwx_pseudo_module_name, summarize_modules,
+    MemoryRegion, ModuleSegment, ModuleSummary, Permissions, RegionFilter, RegionKind,
 };
+pub use target::{find_pid_by_package, process_exists};

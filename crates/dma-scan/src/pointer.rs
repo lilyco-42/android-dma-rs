@@ -1,5 +1,6 @@
 //! Multi-level pointer chain reverse scanner with snapshot serialization & restart revalidation.
 
+use crate::scanbuf::{aligned_offset, visit_region_chunks};
 use crate::ScanError;
 use byteorder::{ByteOrder, LittleEndian};
 use dma_proc::{
@@ -61,23 +62,28 @@ impl PointerMap {
             .par_iter()
             .filter(|r| r.perms.read && !r.is_empty())
             .flat_map(|region| {
-                let Ok(buf) = mem.read_bytes(region.start, region.len() as usize) else {
-                    return Vec::new();
-                };
                 let mut local = Vec::new();
-                let mut off = 0usize;
-                while off + step <= buf.len() {
-                    let target = match ptr_width {
-                        PointerWidth::Bits64 => LittleEndian::read_u64(&buf[off..off + 8]),
-                        PointerWidth::Bits32 => {
-                            u64::from(LittleEndian::read_u32(&buf[off..off + 4]))
+                let overlap = step.saturating_sub(1);
+                visit_region_chunks(mem, region, overlap, |view| {
+                    let mut off = aligned_offset(view, region, step);
+                    while off + step <= view.data.len() && off < view.start_limit {
+                        if view.is_valid(off, step) {
+                            let target = match ptr_width {
+                                PointerWidth::Bits64 => {
+                                    LittleEndian::read_u64(&view.data[off..off + 8])
+                                }
+                                PointerWidth::Bits32 => {
+                                    u64::from(LittleEndian::read_u32(&view.data[off..off + 4]))
+                                }
+                            };
+                            if is_in_ranges(&valid_ranges, target) {
+                                local.push((target, view.addr + off as u64));
+                            }
                         }
-                    };
-                    if is_in_ranges(&valid_ranges, target) {
-                        local.push((target, region.start + off as u64));
+                        off += step;
                     }
-                    off += step;
-                }
+                    true
+                });
                 local
             })
             .collect();

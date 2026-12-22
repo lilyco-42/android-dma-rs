@@ -34,6 +34,13 @@ export interface HeapsResponse {
   heaps: HeapEntry[];
 }
 
+export interface ModuleSegmentItem {
+  index: number;
+  prot: number;
+  start_hex: string;
+  end_hex: string;
+}
+
 export interface ModuleItem {
   name: string;
   path: string;
@@ -41,6 +48,8 @@ export interface ModuleItem {
   end_hex: string;
   size: number;
   segment_count: number;
+  bss_size: number;
+  segments: ModuleSegmentItem[];
 }
 
 export interface RegionItem {
@@ -116,6 +125,49 @@ export interface DisasmResponse {
     bytes_hex: string;
     text: string;
   }>;
+}
+
+export interface TargetPidResponse {
+  pid: number;
+}
+
+export interface ModuleResolveResponse {
+  pid: number;
+  module_name: string;
+  segment_index: number;
+  which: string;
+  address_hex: string;
+}
+
+export interface SignatureCreateResponse {
+  saved: boolean;
+  file: string;
+  resolved_file: string;
+  target_addr_hex: string;
+  range: number;
+  byte_len: number;
+  signature: string;
+}
+
+export interface SignatureFilterResponse {
+  pid: number;
+  success: boolean;
+  changed_count: number;
+  total_count: number;
+  old_signature: string;
+  new_signature: string;
+  file: string;
+  resolved_file: string;
+}
+
+export interface SignatureMatchesResponse {
+  pid: number;
+  file: string | null;
+  pattern: string | null;
+  range_offset: number | null;
+  count: number;
+  matches: string[];
+  appended_to: string | null;
 }
 
 export type I18nDict = Record<string, string>;

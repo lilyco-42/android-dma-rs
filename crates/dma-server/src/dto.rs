@@ -35,6 +35,8 @@ pub struct ModuleItem {
     pub end_hex: String,
     pub size: u64,
     pub segment_count: usize,
+    pub bss_size: u64,
+    pub segments: Vec<ModuleSegmentItem>,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -300,4 +302,136 @@ pub struct HwdbgCapsResponse {
     pub breakpoint_slots: u8,
     pub watchpoint_slots: u8,
     pub debug_arch_version: u8,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ModuleSegmentItem {
+    pub index: i32,
+    pub prot: u8,
+    pub start_hex: String,
+    pub end_hex: String,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ModuleResolveRequest {
+    pub pid: u32,
+    pub module_name: String,
+    pub segment_index: i32,
+    /// `"start"` or `"end"`.
+    pub which: String,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ModuleResolveResponse {
+    pub pid: u32,
+    pub module_name: String,
+    pub segment_index: i32,
+    pub which: String,
+    pub address_hex: String,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TargetFindRequest {
+    pub package_name: String,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TargetSelectRequest {
+    pub pid: u32,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct TargetPidResponse {
+    pub pid: u32,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ScanRegionsRequest {
+    pub pid: u32,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ScanRegionsResponse {
+    pub pid: u32,
+    pub count: usize,
+    pub regions: Vec<RegionItem>,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SignatureCreateRequest {
+    pub pid: u32,
+    pub address_hex: String,
+    /// Half-width in bytes around `address_hex` (1..=1200).
+    pub range: i32,
+    #[serde(default)]
+    pub file_name: Option<String>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct SignatureCreateResponse {
+    pub saved: bool,
+    pub file: String,
+    pub resolved_file: String,
+    pub target_addr_hex: String,
+    pub range: i32,
+    pub byte_len: usize,
+    pub signature: String,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SignatureFilterRequest {
+    pub pid: u32,
+    pub address_hex: String,
+    #[serde(default)]
+    pub file_name: Option<String>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct SignatureFilterResponse {
+    pub pid: u32,
+    pub success: bool,
+    pub changed_count: usize,
+    pub total_count: usize,
+    pub old_signature: String,
+    pub new_signature: String,
+    pub file: String,
+    pub resolved_file: String,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SignatureScanRequest {
+    pub pid: u32,
+    #[serde(default)]
+    pub file_name: Option<String>,
+    #[serde(default)]
+    pub max_hits: Option<usize>,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SignatureMatchRequest {
+    pub pid: u32,
+    pub pattern: String,
+    #[serde(default)]
+    pub range_offset: i64,
+    #[serde(default)]
+    pub max_hits: Option<usize>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct SignatureMatchesResponse {
+    pub pid: u32,
+    pub file: Option<String>,
+    pub pattern: Option<String>,
+    pub range_offset: Option<i64>,
+    pub count: usize,
+    pub matches: Vec<String>,
+    pub appended_to: Option<String>,
 }

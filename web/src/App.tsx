@@ -29,11 +29,16 @@ import type {
   HeapsResponse,
   I18nBundle,
   MapsResponse,
+  ModuleResolveResponse,
   PointerScanResponse,
   PolicyResponse,
   ScanResponse,
   ScriptCheckResponse,
+  SignatureCreateResponse,
+  SignatureFilterResponse,
+  SignatureMatchesResponse,
   TabId,
+  TargetPidResponse,
   TimeHookPlanResponse,
 } from "./types";
 
@@ -81,6 +86,11 @@ export function App() {
   const [disasmAddr, setDisasmAddr] = useState("0x70000000");
   const [disasmHex, setDisasmHex] = useState("1f2003d5 00021fd6 c0035fd6");
   const [disasmResult, setDisasmResult] = useState<DisasmResponse | null>(null);
+  const [targetPackage, setTargetPackage] = useState("");
+  const [resolveModule, setResolveModule] = useState("libil2cpp.so");
+  const [resolveSegment, setResolveSegment] = useState("0");
+  const [resolveWhich, setResolveWhich] = useState<"start" | "end">("start");
+  const [resolveResult, setResolveResult] = useState<ModuleResolveResponse | null>(null);
 
   // Scan state (Exact / XOR / Fuzzy / Pointer)
   const [scanMode, setScanMode] = useState<"i32" | "u32" | "f32" | "aob" | "xor">("i32");
@@ -95,6 +105,14 @@ export function App() {
   const [ptrTarget, setPtrTarget] = useState("0x7000001000");
   const [ptrDepth, setPtrDepth] = useState("2");
   const [ptrResult, setPtrResult] = useState<PointerScanResponse | null>(null);
+  const [sigAddr, setSigAddr] = useState("0x7000001000");
+  const [sigRange, setSigRange] = useState("32");
+  const [sigFile, setSigFile] = useState("Signature.txt");
+  const [sigPattern, setSigPattern] = useState("A0h A1h ?? A3h");
+  const [sigOffset, setSigOffset] = useState("0");
+  const [sigCreateResult, setSigCreateResult] = useState<SignatureCreateResponse | null>(null);
+  const [sigFilterResult, setSigFilterResult] = useState<SignatureFilterResponse | null>(null);
+  const [sigMatchResult, setSigMatchResult] = useState<SignatureMatchesResponse | null>(null);
 
   // Script & Hook state
   const [scriptText, setScriptText] = useState(DEFAULT_WORKFLOW);
@@ -311,6 +329,132 @@ export function App() {
       setLoading(false);
     }
   }, [pidInput, health, ptrTarget, ptrDepth]);
+
+  const runTargetFind = useCallback(async () => {
+    const pkg = targetPackage.trim();
+    if (!pkg) return;
+    setLoading(true);
+    try {
+      const res = await apiJson<TargetPidResponse>("/api/target/find", {
+        method: "POST",
+        body: JSON.stringify({ package_name: pkg }),
+      });
+      setPidInput(String(res.pid));
+      toast.success(`PID ${res.pid}`);
+    } catch (err) {
+      toast.error((err as Error).message);
+    } finally {
+      setLoading(false);
+    }
+  }, [targetPackage]);
+
+  const runModuleResolve = useCallback(async () => {
+    const pid = Number(pidInput || health?.pid || 0);
+    if (!pid) return;
+    setLoading(true);
+    try {
+      const res = await apiJson<ModuleResolveResponse>("/api/module/resolve", {
+        method: "POST",
+        body: JSON.stringify({
+          pid,
+          module_name: resolveModule.trim(),
+          segment_index: Number(resolveSegment) || 0,
+          which: resolveWhich,
+        }),
+      });
+      setResolveResult(res);
+    } catch (err) {
+      toast.error((err as Error).message);
+    } finally {
+      setLoading(false);
+    }
+  }, [pidInput, health, resolveModule, resolveSegment, resolveWhich]);
+
+  const runSignatureCreate = useCallback(async () => {
+    const pid = Number(pidInput || health?.pid || 0);
+    if (!pid) return;
+    setLoading(true);
+    try {
+      const res = await apiJson<SignatureCreateResponse>("/api/signature/create", {
+        method: "POST",
+        body: JSON.stringify({
+          pid,
+          address_hex: sigAddr.trim(),
+          range: Number(sigRange) || 32,
+          file_name: sigFile.trim() || null,
+        }),
+      });
+      setSigCreateResult(res);
+    } catch (err) {
+      toast.error((err as Error).message);
+    } finally {
+      setLoading(false);
+    }
+  }, [pidInput, health, sigAddr, sigRange, sigFile]);
+
+  const runSignatureFilter = useCallback(async () => {
+    const pid = Number(pidInput || health?.pid || 0);
+    if (!pid) return;
+    setLoading(true);
+    try {
+      const res = await apiJson<SignatureFilterResponse>("/api/signature/filter", {
+        method: "POST",
+        body: JSON.stringify({
+          pid,
+          address_hex: sigAddr.trim(),
+          file_name: sigFile.trim() || null,
+        }),
+      });
+      setSigFilterResult(res);
+    } catch (err) {
+      toast.error((err as Error).message);
+    } finally {
+      setLoading(false);
+    }
+  }, [pidInput, health, sigAddr, sigFile]);
+
+  const runSignatureScan = useCallback(async () => {
+    const pid = Number(pidInput || health?.pid || 0);
+    if (!pid) return;
+    setLoading(true);
+    try {
+      const res = await apiJson<SignatureMatchesResponse>("/api/signature/scan", {
+        method: "POST",
+        body: JSON.stringify({
+          pid,
+          file_name: sigFile.trim() || null,
+          max_hits: 64,
+        }),
+      });
+      setSigMatchResult(res);
+    } catch (err) {
+      toast.error((err as Error).message);
+    } finally {
+      setLoading(false);
+    }
+  }, [pidInput, health, sigFile]);
+
+  const runSignatureMatch = useCallback(async () => {
+    const pid = Number(pidInput || health?.pid || 0);
+    if (!pid) return;
+    setLoading(true);
+    try {
+      const res = await apiJson<SignatureMatchesResponse>("/api/signature/match", {
+        method: "POST",
+        body: JSON.stringify({
+          pid,
+          pattern: sigPattern.trim(),
+          range_offset: Number(sigOffset) || 0,
+          max_hits: 64,
+        }),
+      });
+      setSigMatchResult(res);
+    } catch (err) {
+      toast.error((err as Error).message);
+    } finally {
+      setLoading(false);
+    }
+  }, [pidInput, health, sigPattern, sigOffset]);
 
   const runScriptCheck = useCallback(async () => {
     setLoading(true);
@@ -707,6 +851,85 @@ export function App() {
                 </div>
               )}
 
+              {/* Target Lookup & Module Segment Resolver */}
+              <div className="rounded-xl border border-border bg-card p-4 space-y-3">
+                <div className="text-sm font-semibold">{t("target_title")}</div>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  <label className="flex flex-col gap-1 text-sm">
+                    <span>{t("label_package")}</span>
+                    <input
+                      data-testid="target-package-input"
+                      type="text"
+                      value={targetPackage}
+                      onChange={(e) => setTargetPackage(e.target.value)}
+                      placeholder="com.example.game"
+                      className="min-h-11 px-3 rounded-lg border border-input bg-background text-base font-mono"
+                    />
+                  </label>
+                  <div className="flex items-end">
+                    <button
+                      type="button"
+                      data-testid="btn-target-find"
+                      onClick={() => void runTargetFind()}
+                      disabled={loading}
+                      className="w-full min-h-11 px-4 rounded-lg bg-secondary text-secondary-foreground border border-border text-sm font-medium hover:bg-accent"
+                    >
+                      {t("btn_target_find")}
+                    </button>
+                  </div>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-4 gap-3">
+                  <label className="flex flex-col gap-1 text-sm">
+                    <span>{t("label_resolve_module")}</span>
+                    <input
+                      type="text"
+                      value={resolveModule}
+                      onChange={(e) => setResolveModule(e.target.value)}
+                      className="min-h-11 px-3 rounded-lg border border-input bg-background text-base font-mono"
+                    />
+                  </label>
+                  <label className="flex flex-col gap-1 text-sm">
+                    <span>{t("label_resolve_segment")}</span>
+                    <input
+                      type="number"
+                      value={resolveSegment}
+                      onChange={(e) => setResolveSegment(e.target.value)}
+                      className="min-h-11 px-3 rounded-lg border border-input bg-background text-base"
+                    />
+                  </label>
+                  <label className="flex flex-col gap-1 text-sm">
+                    <span>{t("label_resolve_which")}</span>
+                    <select
+                      value={resolveWhich}
+                      onChange={(e) => setResolveWhich(e.target.value as "start" | "end")}
+                      className="min-h-11 px-3 rounded-lg border border-input bg-background text-base"
+                    >
+                      <option value="start">start</option>
+                      <option value="end">end</option>
+                    </select>
+                  </label>
+                  <div className="flex items-end">
+                    <button
+                      type="button"
+                      data-testid="btn-module-resolve"
+                      onClick={() => void runModuleResolve()}
+                      disabled={loading}
+                      className="w-full min-h-11 px-4 rounded-lg bg-primary text-primary-foreground text-sm font-medium"
+                    >
+                      {t("btn_module_resolve")}
+                    </button>
+                  </div>
+                </div>
+                {resolveResult && (
+                  <pre
+                    data-testid="module-resolve-result"
+                    className="p-3 rounded-lg bg-muted text-xs overflow-x-auto"
+                  >
+                    {JSON.stringify(resolveResult, null, 2)}
+                  </pre>
+                )}
+              </div>
+
               {/* ELF Load Bias & Symbol Offset Resolver */}
               <div className="rounded-xl border border-border bg-card p-4 space-y-3">
                 <div className="text-sm font-semibold">{t("elf_title")}</div>
@@ -885,6 +1108,101 @@ export function App() {
                   </div>
                 </div>
               )}
+
+              {/* Linux-compatible Signature Workflow */}
+              <div className="rounded-xl border border-border bg-card p-4 space-y-3">
+                <div className="text-sm font-semibold">{t("signature_title")}</div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+                  <label className="flex flex-col gap-1 text-sm">
+                    <span>{t("label_sig_addr")}</span>
+                    <input
+                      type="text"
+                      value={sigAddr}
+                      onChange={(e) => setSigAddr(e.target.value)}
+                      className="min-h-11 px-3 rounded-lg border border-input bg-background text-base font-mono"
+                    />
+                  </label>
+                  <label className="flex flex-col gap-1 text-sm">
+                    <span>{t("label_sig_range")}</span>
+                    <input
+                      type="number"
+                      value={sigRange}
+                      onChange={(e) => setSigRange(e.target.value)}
+                      className="min-h-11 px-3 rounded-lg border border-input bg-background text-base"
+                    />
+                  </label>
+                  <label className="flex flex-col gap-1 text-sm">
+                    <span>{t("label_sig_file")}</span>
+                    <input
+                      type="text"
+                      value={sigFile}
+                      onChange={(e) => setSigFile(e.target.value)}
+                      className="min-h-11 px-3 rounded-lg border border-input bg-background text-base font-mono"
+                    />
+                  </label>
+                  <label className="flex flex-col gap-1 text-sm">
+                    <span>{t("label_sig_pattern")}</span>
+                    <input
+                      type="text"
+                      value={sigPattern}
+                      onChange={(e) => setSigPattern(e.target.value)}
+                      className="min-h-11 px-3 rounded-lg border border-input bg-background text-base font-mono"
+                    />
+                  </label>
+                  <label className="flex flex-col gap-1 text-sm">
+                    <span>{t("label_sig_offset")}</span>
+                    <input
+                      type="number"
+                      value={sigOffset}
+                      onChange={(e) => setSigOffset(e.target.value)}
+                      className="min-h-11 px-3 rounded-lg border border-input bg-background text-base"
+                    />
+                  </label>
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    onClick={() => void runSignatureCreate()}
+                    disabled={loading}
+                    className="min-h-11 px-3 rounded-lg bg-primary text-primary-foreground text-sm font-medium"
+                  >
+                    {t("btn_sig_create")}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void runSignatureFilter()}
+                    disabled={loading}
+                    className="min-h-11 px-3 rounded-lg border border-border bg-secondary text-secondary-foreground text-sm font-medium"
+                  >
+                    {t("btn_sig_filter")}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void runSignatureScan()}
+                    disabled={loading}
+                    className="min-h-11 px-3 rounded-lg border border-border bg-card text-sm font-medium"
+                  >
+                    {t("btn_sig_scan")}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void runSignatureMatch()}
+                    disabled={loading}
+                    className="min-h-11 px-3 rounded-lg border border-border bg-card text-sm font-medium"
+                  >
+                    {t("btn_sig_match")}
+                  </button>
+                </div>
+                {(sigCreateResult || sigFilterResult || sigMatchResult) && (
+                  <pre className="p-3 rounded-lg bg-muted text-xs overflow-x-auto">
+                    {JSON.stringify(
+                      sigMatchResult ?? sigFilterResult ?? sigCreateResult,
+                      null,
+                      2,
+                    )}
+                  </pre>
+                )}
+              </div>
 
               {/* Stateful Fuzzy Scanner + Multi-Level Pointer Scanner */}
               <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">

@@ -3,6 +3,7 @@
 //! 2. Unknown adjacent-slot XOR key (e.g. Unity ObscuredInt: `[key, value ^ key]` or `[value ^ key, key]`)
 //! 3. Unknown static XOR key via differential sampling (`c1 ^ c2 == v1 ^ v2 => key = c1 ^ v1`)
 
+use crate::scanbuf::{aligned_offset, read_chunk_tolerant, visit_region_chunks, CHUNK_SIZE};
 use crate::ScanError;
 use byteorder::{ByteOrder, LittleEndian};
 use dma_proc::{MemoryRegion, ProcessMemory};
@@ -24,28 +25,38 @@ pub fn scan_xor_known_u32(
     key: u32,
     max_hits: usize,
 ) -> Result<Vec<XorMatch>, ScanError> {
+    if max_hits == 0 {
+        return Ok(Vec::new());
+    }
     let encoded = plain ^ key;
     let mut hits = Vec::new();
-    for region in regions.iter().filter(|r| r.perms.read && !r.is_empty()) {
-        let Ok(buf) = mem.read_bytes(region.start, region.len() as usize) else {
-            continue;
-        };
-        let mut off = 0usize;
-        while off + 4 <= buf.len() {
-            let v = LittleEndian::read_u32(&buf[off..off + 4]);
-            if v == encoded {
-                hits.push(XorMatch {
-                    addr: region.start + off as u64,
-                    key: u64::from(key),
-                    key_addr: None,
-                    raw_encoded: u64::from(v),
-                    decoded: u64::from(plain),
-                });
-                if hits.len() >= max_hits {
-                    return Ok(hits);
+    'regions: for region in regions.iter().filter(|r| r.perms.read && !r.is_empty()) {
+        let mut full = false;
+        visit_region_chunks(mem, region, 3, |view| {
+            let mut off = aligned_offset(view, region, 4);
+            while off + 4 <= view.data.len() && off < view.start_limit {
+                if view.is_valid(off, 4) {
+                    let v = LittleEndian::read_u32(&view.data[off..off + 4]);
+                    if v == encoded {
+                        hits.push(XorMatch {
+                            addr: view.addr + off as u64,
+                            key: u64::from(key),
+                            key_addr: None,
+                            raw_encoded: u64::from(v),
+                            decoded: u64::from(plain),
+                        });
+                        if hits.len() >= max_hits {
+                            full = true;
+                            return false;
+                        }
+                    }
                 }
+                off += 4;
             }
-            off += 4;
+            true
+        });
+        if full {
+            break 'regions;
         }
     }
     Ok(hits)
@@ -58,28 +69,38 @@ pub fn scan_xor_known_u64(
     key: u64,
     max_hits: usize,
 ) -> Result<Vec<XorMatch>, ScanError> {
+    if max_hits == 0 {
+        return Ok(Vec::new());
+    }
     let encoded = plain ^ key;
     let mut hits = Vec::new();
-    for region in regions.iter().filter(|r| r.perms.read && !r.is_empty()) {
-        let Ok(buf) = mem.read_bytes(region.start, region.len() as usize) else {
-            continue;
-        };
-        let mut off = 0usize;
-        while off + 8 <= buf.len() {
-            let v = LittleEndian::read_u64(&buf[off..off + 8]);
-            if v == encoded {
-                hits.push(XorMatch {
-                    addr: region.start + off as u64,
-                    key,
-                    key_addr: None,
-                    raw_encoded: v,
-                    decoded: plain,
-                });
-                if hits.len() >= max_hits {
-                    return Ok(hits);
+    'regions: for region in regions.iter().filter(|r| r.perms.read && !r.is_empty()) {
+        let mut full = false;
+        visit_region_chunks(mem, region, 7, |view| {
+            let mut off = aligned_offset(view, region, 8);
+            while off + 8 <= view.data.len() && off < view.start_limit {
+                if view.is_valid(off, 8) {
+                    let v = LittleEndian::read_u64(&view.data[off..off + 8]);
+                    if v == encoded {
+                        hits.push(XorMatch {
+                            addr: view.addr + off as u64,
+                            key,
+                            key_addr: None,
+                            raw_encoded: v,
+                            decoded: plain,
+                        });
+                        if hits.len() >= max_hits {
+                            full = true;
+                            return false;
+                        }
+                    }
                 }
+                off += 8;
             }
-            off += 8;
+            true
+        });
+        if full {
+            break 'regions;
         }
     }
     Ok(hits)
@@ -94,39 +115,59 @@ pub fn scan_xor_adjacent_key(
     key_offsets: &[isize],
     max_hits: usize,
 ) -> Result<Vec<XorMatch>, ScanError> {
+    if max_hits == 0 || key_offsets.is_empty() {
+        return Ok(Vec::new());
+    }
+    let min_k = key_offsets.iter().copied().min().unwrap_or(0).min(0);
+    let max_k = key_offsets.iter().copied().max().unwrap_or(0).max(0);
+    let lead = (-min_k) as usize;
+    let trail = max_k as usize + 4;
     let mut hits = Vec::new();
-    for region in regions.iter().filter(|r| r.perms.read && !r.is_empty()) {
-        let Ok(buf) = mem.read_bytes(region.start, region.len() as usize) else {
-            continue;
-        };
-        let mut off = 0usize;
-        while off + 4 <= buf.len() {
-            let raw = LittleEndian::read_u32(&buf[off..off + 4]);
-            for &koff in key_offsets {
-                let kpos = off as isize + koff;
-                if kpos < 0 || (kpos as usize) + 4 > buf.len() {
-                    continue;
-                }
-                let kpos = kpos as usize;
-                let key = LittleEndian::read_u32(&buf[kpos..kpos + 4]);
-                // Skip trivial zero-key matches unless caller specifically wants them elsewhere.
-                if key == 0 {
-                    continue;
-                }
-                if (raw ^ key) == target_plain {
-                    hits.push(XorMatch {
-                        addr: region.start + off as u64,
-                        key: u64::from(key),
-                        key_addr: Some(region.start + kpos as u64),
-                        raw_encoded: u64::from(raw),
-                        decoded: u64::from(target_plain),
-                    });
-                    if hits.len() >= max_hits {
-                        return Ok(hits);
+    'regions: for region in regions.iter().filter(|r| r.perms.read && !r.is_empty()) {
+        let mut chunk_start = region.start;
+        while chunk_start < region.end {
+            let chunk_end = (chunk_start + CHUNK_SIZE as u64).min(region.end);
+            let read_start = chunk_start.saturating_sub(lead as u64).max(region.start);
+            let read_end = (chunk_end + trail as u64).min(region.end);
+            let len = (read_end - read_start) as usize;
+            let (data, valid) = read_chunk_tolerant(mem, read_start, len);
+            let rel_start = chunk_start - region.start;
+            let align_skip = (4 - rel_start % 4) % 4;
+            let mut cand = chunk_start + align_skip;
+            while cand < chunk_end {
+                let rel = (cand - read_start) as usize;
+                if rel + 4 <= data.len() && valid[rel..rel + 4].iter().all(|&v| v) {
+                    let raw = LittleEndian::read_u32(&data[rel..rel + 4]);
+                    for &koff in key_offsets {
+                        let krel = rel as isize + koff;
+                        if krel < 0 {
+                            continue;
+                        }
+                        let krel = krel as usize;
+                        if krel + 4 > data.len() || !valid[krel..krel + 4].iter().all(|&v| v) {
+                            continue;
+                        }
+                        let key = LittleEndian::read_u32(&data[krel..krel + 4]);
+                        if key == 0 {
+                            continue;
+                        }
+                        if (raw ^ key) == target_plain {
+                            hits.push(XorMatch {
+                                addr: cand,
+                                key: u64::from(key),
+                                key_addr: Some(read_start + krel as u64),
+                                raw_encoded: u64::from(raw),
+                                decoded: u64::from(target_plain),
+                            });
+                            if hits.len() >= max_hits {
+                                break 'regions;
+                            }
+                        }
                     }
                 }
+                cand += 4;
             }
-            off += 4;
+            chunk_start = chunk_end;
         }
     }
     Ok(hits)
@@ -148,18 +189,31 @@ impl XorDiffSession {
         max_slots: usize,
     ) -> Result<Self, ScanError> {
         let mut snapshot = Vec::new();
+        if max_slots == 0 {
+            return Ok(Self {
+                first_plain,
+                snapshot,
+            });
+        }
         'outer: for region in regions.iter().filter(|r| r.perms.read && !r.is_empty()) {
-            let Ok(buf) = mem.read_bytes(region.start, region.len() as usize) else {
-                continue;
-            };
-            let mut off = 0usize;
-            while off + 4 <= buf.len() {
-                let val = LittleEndian::read_u32(&buf[off..off + 4]);
-                snapshot.push((region.start + off as u64, val));
-                if snapshot.len() >= max_slots {
-                    break 'outer;
+            let mut full = false;
+            visit_region_chunks(mem, region, 3, |view| {
+                let mut off = aligned_offset(view, region, 4);
+                while off + 4 <= view.data.len() && off < view.start_limit {
+                    if view.is_valid(off, 4) {
+                        let val = LittleEndian::read_u32(&view.data[off..off + 4]);
+                        snapshot.push((view.addr + off as u64, val));
+                        if snapshot.len() >= max_slots {
+                            full = true;
+                            return false;
+                        }
+                    }
+                    off += 4;
                 }
-                off += 4;
+                true
+            });
+            if full {
+                break 'outer;
             }
         }
         Ok(Self {

@@ -17,6 +17,8 @@ use utoipa_scalar::{Scalar, Servable};
 pub struct AppState {
     pub i18n_path: Option<PathBuf>,
     pub fuzzy_session: Arc<RwLock<Option<FuzzySession>>>,
+    /// Currently selected global target PID (`target.select` / `target.attach`).
+    pub selected_pid: Arc<RwLock<Option<u32>>>,
 }
 
 #[derive(OpenApi)]
@@ -32,6 +34,16 @@ pub struct AppState {
         routes::policy,
         routes::heaps,
         routes::maps,
+        routes::module_resolve,
+        routes::target_find,
+        routes::target_select,
+        routes::target_attach,
+        routes::target_get,
+        routes::scan_regions,
+        routes::signature_create,
+        routes::signature_filter,
+        routes::signature_scan,
+        routes::signature_match,
         routes::elf,
         routes::mem_read,
         routes::read_string_handler,
@@ -52,8 +64,23 @@ pub struct AppState {
         dto::ApiErrorBody,
         dto::HealthResponse,
         dto::MapsRequest,
+        dto::ModuleSegmentItem,
         dto::ModuleItem,
         dto::RegionItem,
+        dto::ModuleResolveRequest,
+        dto::ModuleResolveResponse,
+        dto::TargetFindRequest,
+        dto::TargetSelectRequest,
+        dto::TargetPidResponse,
+        dto::ScanRegionsRequest,
+        dto::ScanRegionsResponse,
+        dto::SignatureCreateRequest,
+        dto::SignatureCreateResponse,
+        dto::SignatureFilterRequest,
+        dto::SignatureFilterResponse,
+        dto::SignatureScanRequest,
+        dto::SignatureMatchRequest,
+        dto::SignatureMatchesResponse,
         dto::MapsResponse,
         dto::ElfRequest,
         dto::ElfResponse,
@@ -106,6 +133,16 @@ pub fn build_router(state: AppState, static_dir: Option<PathBuf>) -> Router {
         .route("/api/policy", get(routes::policy))
         .route("/api/heaps", get(routes::heaps))
         .route("/api/maps", post(routes::maps))
+        .route("/api/module/resolve", post(routes::module_resolve))
+        .route("/api/target/find", post(routes::target_find))
+        .route("/api/target/select", post(routes::target_select))
+        .route("/api/target/attach", post(routes::target_attach))
+        .route("/api/target/get", get(routes::target_get))
+        .route("/api/scan/regions", post(routes::scan_regions))
+        .route("/api/signature/create", post(routes::signature_create))
+        .route("/api/signature/filter", post(routes::signature_filter))
+        .route("/api/signature/scan", post(routes::signature_scan))
+        .route("/api/signature/match", post(routes::signature_match))
         .route("/api/elf", post(routes::elf))
         .route("/api/mem/read", post(routes::mem_read))
         .route("/api/mem/read-string", post(routes::read_string_handler))
@@ -193,5 +230,89 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(res.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn exposes_parity_target_regions_and_openapi_paths() {
+        let app = build_router(AppState::default(), None);
+        let pid = std::process::id();
+
+        let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap();
+        let end = cmdline
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(cmdline.len());
+        let argv0 = String::from_utf8_lossy(&cmdline[..end]).into_owned();
+
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/target/find")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({ "package_name": argv0 }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(res.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["pid"], pid);
+
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/scan/regions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::json!({ "pid": pid }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(res.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(value["count"].as_u64().unwrap() > 0);
+
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .uri("/openapi.json")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let body = axum::body::to_bytes(res.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let doc: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        for path in [
+            "/api/module/resolve",
+            "/api/target/find",
+            "/api/target/select",
+            "/api/target/attach",
+            "/api/target/get",
+            "/api/scan/regions",
+            "/api/signature/create",
+            "/api/signature/filter",
+            "/api/signature/scan",
+            "/api/signature/match",
+        ] {
+            assert!(
+                doc["paths"].get(path).is_some(),
+                "missing OpenAPI path {path}"
+            );
+        }
     }
 }
