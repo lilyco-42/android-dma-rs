@@ -1,3 +1,4 @@
+use android_dma_rs::offsets::{probe_offsets, DEFAULT_OFFSET_TABLE, MAX_READ_BYTES};
 use android_dma_rs::{list_heaps, probe_owned_buffer, DEFAULT_HEAP_ROOT};
 use clap::{Parser, Subcommand};
 use dma_inject::query_hw_debug_caps;
@@ -134,6 +135,18 @@ enum Commands {
     },
     /// Query ARM64 hardware breakpoint (BRP) and watchpoint (WRP) slot counts via ptrace (T1).
     HwdbgCaps { pid: u32 },
+    /// Resolve Sy offline RVA offsets against a module mapping base and read values (T0).
+    Offsets {
+        pid: u32,
+        /// Target module name or path substring, e.g. libil2cpp.so.
+        module: String,
+        /// Offset table file with comma/whitespace-separated hex RVAs.
+        #[arg(long, default_value = DEFAULT_OFFSET_TABLE)]
+        table: String,
+        /// Bytes to read at each resolved address (1..=4096).
+        #[arg(long, default_value_t = 8, value_parser = clap::value_parser!(u64).range(1..=MAX_READ_BYTES as u64))]
+        len: u64,
+    },
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -315,6 +328,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             print_json(&disassemble_aarch64(addr, &bytes.data, count))
         }
         Commands::HwdbgCaps { pid } => print_json(&query_hw_debug_caps(pid)?),
+        Commands::Offsets {
+            pid,
+            module,
+            table,
+            len,
+        } => print_json(&probe_offsets(pid, &module, &table, len as usize)?),
     }
 }
 

@@ -1,7 +1,9 @@
-//! Android/Linux DMA-BUF heap discovery and owned-buffer diagnostics.
-//! This crate never opens process memory and never exposes physical addresses.
+//! Android/Linux DMA-BUF heap discovery, owned-buffer diagnostics, and
+//! OS-permitted cross-process memory toolkit.
+//! Never exposes physical addresses.
 
 mod buffer;
+pub mod offsets;
 pub use buffer::{Access, OwnedBuffer};
 use serde::Serialize;
 use std::{
