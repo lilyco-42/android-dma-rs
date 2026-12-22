@@ -1,6 +1,8 @@
 //! Sy offline RVA offset table parsing and read-only probing.
 
-use dma_proc::{read_process_maps, summarize_modules, LinuxProcessMemory, ProcessMemory};
+use dma_proc::{
+    read_process_maps, summarize_modules, LinuxProcessMemory, ModuleSummary, ProcessMemory,
+};
 use serde::Serialize;
 use std::fmt::Write as _;
 use std::fs;
@@ -26,6 +28,7 @@ pub struct OffsetReport {
     pub base: String,
     pub table_path: String,
     pub read_len: usize,
+    pub auto_selected: bool,
     pub readable_count: usize,
     pub entries: Vec<OffsetEntry>,
 }
@@ -63,9 +66,9 @@ pub fn parse_offset_table(text: &str) -> Result<Vec<u64>, String> {
 }
 
 fn resolve_module<'a>(
-    modules: &'a [dma_proc::ModuleSummary],
+    modules: &'a [ModuleSummary],
     needle: &str,
-) -> Result<&'a dma_proc::ModuleSummary, String> {
+) -> Result<&'a ModuleSummary, String> {
     if let Some(exact) = modules
         .iter()
         .find(|m| m.name == needle || m.path == needle)
@@ -90,10 +93,65 @@ fn resolve_module<'a>(
     }
 }
 
+fn module_score(
+    mem: &dyn ProcessMemory,
+    module: &ModuleSummary,
+    offsets: &[u64],
+    read_len: usize,
+) -> usize {
+    let mut buf = vec![0u8; read_len];
+    let mut score = 0usize;
+    for &rva in offsets {
+        let Some(addr) = module.base.checked_add(rva) else {
+            continue;
+        };
+        let Some(end) = addr.checked_add(read_len as u64) else {
+            continue;
+        };
+        if end > module.end {
+            continue;
+        }
+        if mem.read_exact_at(addr, &mut buf).is_ok() {
+            score += 1;
+        }
+    }
+    score
+}
+
+fn select_best_module<'a>(
+    mem: &dyn ProcessMemory,
+    modules: &'a [ModuleSummary],
+    offsets: &[u64],
+    read_len: usize,
+) -> Result<&'a ModuleSummary, String> {
+    let mut best: Option<(usize, u64, &ModuleSummary)> = None;
+    for module in modules {
+        if !module.has_exec || !module.path.starts_with('/') {
+            continue;
+        }
+        let score = module_score(mem, module, offsets, read_len);
+        if score == 0 {
+            continue;
+        }
+        let replace = match best {
+            None => true,
+            Some((best_score, best_size, _)) => {
+                score > best_score || (score == best_score && module.size > best_size)
+            }
+        };
+        if replace {
+            best = Some((score, module.size, module));
+        }
+    }
+    best.map(|(_, _, module)| module)
+        .ok_or_else(|| "no executable module matched the offset table".to_string())
+}
+
 /// Resolve and read the given RVAs relative to the target module mapping base.
+/// When `module` is `None`, the executable module with the most readable in-bounds RVAs is used.
 pub fn probe_offsets(
     pid: u32,
-    module: &str,
+    module: Option<&str>,
     table_path: &str,
     read_len: usize,
 ) -> Result<OffsetReport, String> {
@@ -105,8 +163,14 @@ pub fn probe_offsets(
     let offsets = parse_offset_table(&text)?;
     let regions = read_process_maps(pid).map_err(|e| format!("failed to read maps: {e}"))?;
     let modules = summarize_modules(&regions);
-    let found = resolve_module(&modules, module)?;
     let mem = LinuxProcessMemory::open_auto(pid);
+    let (found, auto_selected) = match module {
+        Some(needle) => (resolve_module(&modules, needle)?, false),
+        None => (
+            select_best_module(&mem, &modules, &offsets, read_len)?,
+            true,
+        ),
+    };
 
     let mut entries = Vec::with_capacity(offsets.len());
     let mut readable_count = 0usize;
@@ -154,6 +218,7 @@ pub fn probe_offsets(
         base: format!("{:#x}", found.base),
         table_path: table_path.to_string(),
         read_len,
+        auto_selected,
         readable_count,
         entries,
     })
@@ -162,6 +227,21 @@ pub fn probe_offsets(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dma_proc::BufferMemory;
+
+    fn module(name: &str, base: u64, size: u64) -> ModuleSummary {
+        ModuleSummary {
+            name: name.into(),
+            path: format!("/system/lib64/{name}"),
+            base,
+            end: base + size,
+            size,
+            segment_count: 1,
+            has_exec: true,
+            has_write: false,
+            bss_size: 0,
+        }
+    }
 
     #[test]
     fn parses_comma_and_comment_lines() {
@@ -177,5 +257,20 @@ mod tests {
         assert!(parse_offset_table("# only comment\n").is_err());
         assert!(parse_offset_table("nothex").is_err());
         assert!(parse_offset_table("0x").is_err());
+    }
+
+    #[test]
+    fn auto_selects_module_with_most_in_bounds_readable_offsets() {
+        let mem = BufferMemory::new(1);
+        mem.add_segment(0x10000, vec![0x11; 0x400]);
+        mem.add_segment(0x20000, vec![0x22; 0x400]);
+        let modules = vec![
+            module("partial.so", 0x10000, 0x200),
+            module("best.so", 0x20000, 0x400),
+        ];
+        let offsets = [0x100u64, 0x180, 0x300];
+        let selected = select_best_module(&mem, &modules, &offsets, 8).unwrap();
+        assert_eq!(selected.name, "best.so");
+        assert_eq!(module_score(&mem, selected, &offsets, 8), 3);
     }
 }

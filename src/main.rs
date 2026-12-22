@@ -138,8 +138,8 @@ enum Commands {
     /// Resolve Sy offline RVA offsets against a module mapping base and read values (T0).
     Offsets {
         pid: u32,
-        /// Target module name or path substring, e.g. libil2cpp.so.
-        module: String,
+        /// Target module name or path substring, e.g. libil2cpp.so; omit to auto-select the best matching executable module.
+        module: Option<String>,
         /// Offset table file with comma/whitespace-separated hex RVAs.
         #[arg(long, default_value = DEFAULT_OFFSET_TABLE)]
         table: String,
@@ -333,7 +333,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             module,
             table,
             len,
-        } => print_json(&probe_offsets(pid, &module, &table, len as usize)?),
+        } => print_json(&probe_offsets(
+            pid,
+            module.as_deref(),
+            &table,
+            len as usize,
+        )?),
     }
 }
 
