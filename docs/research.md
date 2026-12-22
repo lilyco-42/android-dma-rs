@@ -2,7 +2,7 @@
 
 ## 需求基线
 
-为自有 Android/Linux 设备提供用户态 DMA-BUF heap 枚举、自有缓冲区分配、CPU 映射与缓存同步诊断；不读取其他进程内存、不暴露物理地址、不切换页表、不探测受保护 heap。验收是 Android ARM64 编译通过，并在 ReferenceDevice 的普通 system heap 上完成写入/读取回环。
+为自有 Android/Linux 设备提供用户态 DMA-BUF heap 枚举、自有缓冲区分配、CPU 映射与缓存同步诊断，并允许在系统权限范围内读取/修改其他进程内存（用于内存分析、扫描与注入）；不暴露物理地址、不切换页表、不探测受保护 heap。验收是 Android ARM64 编译通过，并在 ReferenceDevice 的普通 system heap 上完成写入/读取回环。
 
 ## 核心事实
 
