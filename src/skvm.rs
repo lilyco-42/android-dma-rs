@@ -26,7 +26,20 @@ pub struct SkvmThunk {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SkvmThunkGroup {
+    pub section: String,
+    pub branch_count: usize,
+    pub vm_thunks: usize,
+    pub non_vm_thunks: usize,
+    pub table_address: String,
+    pub vm_index_min: u32,
+    pub vm_index_max: u32,
+    pub sample: Option<SkvmThunk>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SkvmBytecode {
+    pub table_address: String,
     pub rva: String,
     pub encoded_len: u64,
     pub encrypted: bool,
@@ -37,7 +50,8 @@ pub struct SkvmBytecode {
 pub struct SkvmReport {
     pub file: String,
     pub vm_sections: Vec<SkvmSection>,
-    pub thunks: Vec<SkvmThunk>,
+    pub thunk_groups: Vec<SkvmThunkGroup>,
+    pub tables: Vec<SkvmBytecode>,
     pub bytecode: Option<SkvmBytecode>,
     pub strings: Vec<String>,
     pub extracted: Vec<String>,
@@ -49,14 +63,7 @@ struct ElfView<'a> {
 
 impl<'a> ElfView<'a> {
     fn contains_vm_name(name: &str) -> bool {
-        name.starts_with(".skvmp") || name.starts_with(".s") && name.ends_with(".x")
-    }
-
-    fn section_data(&self, name: &str) -> Option<(u64, &'a [u8])> {
-        self.sections
-            .iter()
-            .find(|(n, _, _, _)| n == name)
-            .map(|(_, addr, _, data)| (*addr, *data))
+        name.starts_with(".skvmp") || (name.starts_with(".s") && name.ends_with(".x"))
     }
 
     fn read_at(&self, address: u64, len: usize) -> Option<&'a [u8]> {
@@ -122,24 +129,38 @@ fn movk_w17_imm(insn: u32) -> Option<u32> {
     }
 }
 
-fn parse_stub(view: &ElfView<'_>, stub: u64) -> (Option<u32>, Option<u64>, Option<u64>) {
-    let Some(insns) = view.read_at(stub, 32) else {
-        return (None, None, None);
-    };
+fn parse_stub(view: &ElfView<'_>, stub: u64) -> Option<(u32, u64, u64)> {
+    let insns = view.read_at(stub, 24)?;
     let words: Vec<u32> = insns
         .chunks_exact(4)
-        .filter_map(|c| c.try_into().ok().map(u32::from_le_bytes))
+        .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
         .collect();
-    if words.len() < 6 {
-        return (None, None, None);
+    if words.len() < 6 || words[0] != 0xd110_03ff || words[1] != 0xa908_47f0 {
+        return None;
     }
-    let index = movz_w17_imm(words[3]).map(|low| {
-        let high = movk_w17_imm(words[4]).unwrap_or(0);
-        low | (high << 16)
-    });
-    let table = decode_adr(stub + 8, words[2]);
-    let dispatcher = decode_b(stub + 20, words[5]);
-    (index, table, dispatcher)
+    let low = movz_w17_imm(words[3])?;
+    let high = movk_w17_imm(words[4]).unwrap_or(0);
+    let index = low | (high << 16);
+    let table = decode_adr(stub + 8, words[2])?;
+    let dispatcher = decode_b(stub + 20, words[5])?;
+    Some((index, table, dispatcher))
+}
+
+fn table_for(view: &ElfView<'_>, table_address: u64) -> Option<SkvmBytecode> {
+    let rva = view.read_u64(table_address)?;
+    let encoded_len = view.read_u64(table_address + 8)?;
+    let bytes = view.read_at(rva, encoded_len as usize)?;
+    let non_printable = bytes
+        .iter()
+        .filter(|b| !b.is_ascii_graphic() && !b.is_ascii_whitespace())
+        .count();
+    Some(SkvmBytecode {
+        table_address: format!("{table_address:#x}"),
+        rva: format!("{rva:#x}"),
+        encoded_len,
+        encrypted: non_printable * 4 > bytes.len(),
+        sha256: sha256_hex(bytes),
+    })
 }
 
 pub fn inspect_skvm(path: &str, extract_dir: Option<&str>) -> Result<SkvmReport, String> {
@@ -168,63 +189,67 @@ pub fn inspect_skvm(path: &str, extract_dir: Option<&str>) -> Result<SkvmReport,
         sections: view_sections,
     };
 
-    let mut thunks = Vec::new();
-    let mut table_address = None;
-    let mut dispatcher = None;
-    let mut index_table = Vec::new();
-    for (name, addr, size, data) in &view.sections {
+    let mut thunk_groups = Vec::new();
+    let mut table_addresses: Vec<u64> = Vec::new();
+    for (name, addr, _, data) in &view.sections {
         if !name.starts_with(".skvmp.fn.v1.") {
             continue;
         }
-        index_table.push((name.clone(), *addr, *size));
-        let Some(first) = data
-            .get(..4)
-            .and_then(|b| b.try_into().ok())
-            .map(u32::from_le_bytes)
-        else {
-            continue;
-        };
-        let Some(stub) = decode_b(*addr, first) else {
-            continue;
-        };
-        let (vm_index, table, disp) = parse_stub(&view, stub);
-        if dispatcher.is_none() {
-            dispatcher = disp;
+        let mut branch_count = 0usize;
+        let mut vm_thunks = 0usize;
+        let mut vm_index_min = u32::MAX;
+        let mut vm_index_max = 0u32;
+        let mut group_tables: Vec<u64> = Vec::new();
+        let mut sample = None;
+        for (i, chunk) in data.chunks_exact(4).enumerate() {
+            let pc = addr + (i * 4) as u64;
+            let insn = u32::from_le_bytes(chunk.try_into().unwrap());
+            let Some(stub) = decode_b(pc, insn) else {
+                continue;
+            };
+            branch_count += 1;
+            let Some((index, table, dispatcher)) = parse_stub(&view, stub) else {
+                continue;
+            };
+            vm_thunks += 1;
+            vm_index_min = vm_index_min.min(index);
+            vm_index_max = vm_index_max.max(index);
+            if !group_tables.contains(&table) {
+                group_tables.push(table);
+            }
+            if !table_addresses.contains(&table) {
+                table_addresses.push(table);
+            }
+            if sample.is_none() {
+                sample = Some(SkvmThunk {
+                    section: name.clone(),
+                    stub_address: format!("{stub:#x}"),
+                    dispatcher: Some(format!("{dispatcher:#x}")),
+                    vm_index: Some(index),
+                    table_address: Some(format!("{table:#x}")),
+                });
+            }
         }
-        if table_address.is_none() {
-            table_address = table;
-        }
-        thunks.push(SkvmThunk {
+        thunk_groups.push(SkvmThunkGroup {
             section: name.clone(),
-            stub_address: format!("{stub:#x}"),
-            dispatcher: disp.map(|d| format!("{d:#x}")),
-            vm_index,
-            table_address: table.map(|t| format!("{t:#x}")),
+            branch_count,
+            vm_thunks,
+            non_vm_thunks: branch_count - vm_thunks,
+            table_address: group_tables
+                .first()
+                .map(|t| format!("{t:#x}"))
+                .unwrap_or_default(),
+            vm_index_min: if vm_thunks == 0 { 0 } else { vm_index_min },
+            vm_index_max,
+            sample,
         });
     }
 
-    let bytecode = table_address.and_then(|table| {
-        let rva = view.read_u64(table)?;
-        let encoded_len = view.read_u64(table + 8)?;
-        let data_start = view.section_data(".skvmp.text")?.0;
-        let data_len = view.section_data(".skvmp.text")?.1.len() as u64;
-        if rva < data_start || rva.checked_add(encoded_len)? > data_start + data_len {
-            return None;
-        }
-        let bytes = view.read_at(rva, encoded_len as usize)?;
-        let encrypted = bytes
-            .iter()
-            .filter(|b| !b.is_ascii_graphic() && !b.is_ascii_whitespace())
-            .count()
-            * 4
-            > bytes.len();
-        Some(SkvmBytecode {
-            rva: format!("{rva:#x}"),
-            encoded_len,
-            encrypted,
-            sha256: sha256_hex(bytes),
-        })
-    });
+    let tables: Vec<SkvmBytecode> = table_addresses
+        .iter()
+        .filter_map(|addr| table_for(&view, *addr))
+        .collect();
+    let bytecode = tables.first().cloned();
 
     let mut strings = Vec::new();
     for (name, _, _, data) in &view.sections {
@@ -250,17 +275,17 @@ pub fn inspect_skvm(path: &str, extract_dir: Option<&str>) -> Result<SkvmReport,
             fs::write(&out, data).map_err(|e| format!("failed to write {}: {e}", out.display()))?;
             extracted.push(out.to_string_lossy().into_owned());
         }
-        if let (Some(table), Some(bc)) = (table_address, &bytecode) {
-            let rva = view.read_u64(table).unwrap_or(0);
-            if let Some((_, data)) = view.section_data(".skvmp.text") {
-                let section_base = view.section_data(".skvmp.text").unwrap().0;
-                let off = (rva - section_base) as usize;
-                if let Some(bytes) = data.get(off..off + bc.encoded_len as usize) {
-                    let out = Path::new(dir).join("skvm-bytecode.bin");
-                    fs::write(&out, bytes)
-                        .map_err(|e| format!("failed to write {}: {e}", out.display()))?;
-                    extracted.push(out.to_string_lossy().into_owned());
-                }
+        for table in &tables {
+            let rva = u64::from_str_radix(table.rva.trim_start_matches("0x"), 16)
+                .map_err(|e| format!("invalid rva {}: {e}", table.rva))?;
+            if let Some(bytes) = view.read_at(rva, table.encoded_len as usize) {
+                let out = Path::new(dir).join(format!(
+                    "skvm-bytecode-{}.bin",
+                    table.rva.trim_start_matches("0x")
+                ));
+                fs::write(&out, bytes)
+                    .map_err(|e| format!("failed to write {}: {e}", out.display()))?;
+                extracted.push(out.to_string_lossy().into_owned());
             }
         }
     }
@@ -268,7 +293,8 @@ pub fn inspect_skvm(path: &str, extract_dir: Option<&str>) -> Result<SkvmReport,
     Ok(SkvmReport {
         file: path.to_string(),
         vm_sections,
-        thunks,
+        thunk_groups,
+        tables,
         bytecode,
         strings,
         extracted,
