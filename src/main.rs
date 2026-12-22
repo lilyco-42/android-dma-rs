@@ -1,9 +1,11 @@
 use android_dma_rs::{list_heaps, probe_owned_buffer, DEFAULT_HEAP_ROOT};
 use clap::{Parser, Subcommand};
+use dma_inject::query_hw_debug_caps;
 use dma_proc::{
+    disassemble_aarch64, dump_module_to_file, dump_range_to_file,
     elf::{resolve_symbol_in_file, ElfLayout},
-    read_process_maps, summarize_modules, IoMode, LinuxProcessMemory, PointerWidth, ProcessMemory,
-    RegionFilter,
+    find_rwx_pseudo_modules, read_process_maps, summarize_modules, IoMode, LinuxProcessMemory,
+    PointerWidth, ProcessMemory, RegionFilter,
 };
 use dma_scan::{
     scan_exact, scan_pointer_chains, ExactQuery, PointerMap, PointerScanConfig, TypedValue,
@@ -110,6 +112,28 @@ enum Commands {
     },
     /// Inspect current process UID and effective Linux capabilities (T0).
     Policy,
+    /// Fault-tolerant dump of a memory range `[start, start + len)` to `.bin` with SHA-256 (T1).
+    Dump {
+        pid: u32,
+        start_hex: String,
+        len: usize,
+        out_path: String,
+    },
+    /// Fault-tolerant dump of an ELF module (including contiguous BSS) to `.bin` (T1).
+    DumpModule {
+        pid: u32,
+        module: String,
+        out_path: String,
+    },
+    /// Disassemble AArch64 instructions from target process memory (T0).
+    Disasm {
+        pid: u32,
+        addr_hex: String,
+        #[arg(default_value_t = 16)]
+        count: usize,
+    },
+    /// Query ARM64 hardware breakpoint (BRP) and watchpoint (WRP) slot counts via ptrace (T1).
+    HwdbgCaps { pid: u32 },
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -135,9 +159,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             };
             let matched: Vec<_> = regions.into_iter().filter(|r| filter.matches(r)).collect();
             let modules = summarize_modules(&matched);
+            let rwx_pseudo_modules = find_rwx_pseudo_modules(&matched);
             print_json(&serde_json::json!({
                 "pid": pid,
                 "modules": modules,
+                "rwx_pseudo_modules": rwx_pseudo_modules,
                 "regions": matched,
             }))
         }
@@ -259,6 +285,36 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let policy = SecurityPolicy::with_max_tier(SecurityTier::from_str(&allow_tier)?);
             print_json(&script.execute(&policy)?)
         }
+        Commands::Dump {
+            pid,
+            start_hex,
+            len,
+            out_path,
+        } => {
+            let start = parse_hex_u64(&start_hex)?;
+            let mem = LinuxProcessMemory::open_auto(pid);
+            print_json(&dump_range_to_file(&mem, start, len, out_path)?)
+        }
+        Commands::DumpModule {
+            pid,
+            module,
+            out_path,
+        } => {
+            let regions = read_process_maps(pid)?;
+            let mem = LinuxProcessMemory::open_auto(pid);
+            print_json(&dump_module_to_file(&mem, &regions, &module, out_path)?)
+        }
+        Commands::Disasm {
+            pid,
+            addr_hex,
+            count,
+        } => {
+            let addr = parse_hex_u64(&addr_hex)?;
+            let mem = LinuxProcessMemory::open_auto(pid);
+            let bytes = mem.read_fault_tolerant(addr, count.saturating_mul(4));
+            print_json(&disassemble_aarch64(addr, &bytes.data, count))
+        }
+        Commands::HwdbgCaps { pid } => print_json(&query_hw_debug_caps(pid)?),
     }
 }
 
@@ -268,6 +324,13 @@ fn parse_hex_u64(s: &str) -> Result<u64, Box<dyn std::error::Error>> {
 }
 
 fn print_json<T: serde::Serialize>(value: &T) -> Result<(), Box<dyn std::error::Error>> {
-    println!("{}", serde_json::to_string_pretty(value)?);
+    use std::io::Write;
+    let json = serde_json::to_string_pretty(value)?;
+    let mut out = std::io::stdout().lock();
+    if let Err(e) = writeln!(out, "{json}") {
+        if e.kind() != std::io::ErrorKind::BrokenPipe {
+            return Err(e.into());
+        }
+    }
     Ok(())
 }

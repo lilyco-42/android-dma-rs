@@ -221,3 +221,83 @@ pub struct PointerScanResponse {
     pub count: usize,
     pub chains: Vec<PointerChainItem>,
 }
+
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DisasmRequest {
+    /// Optional target PID; when omitted, `hex_bytes` is disassembled directly.
+    #[serde(default)]
+    pub pid: Option<u32>,
+    pub addr_hex: String,
+    #[serde(default)]
+    pub count: Option<usize>,
+    #[serde(default)]
+    pub hex_bytes: Option<String>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct DisasmItem {
+    pub addr_hex: String,
+    pub bytes_hex: String,
+    pub text: String,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct DisasmResponse {
+    pub count: usize,
+    pub instructions: Vec<DisasmItem>,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ReadStringRequest {
+    pub pid: u32,
+    pub addr_hex: String,
+    /// `"utf8"` (C-string) or `"utf16le"`.
+    #[serde(default)]
+    pub encoding: Option<String>,
+    #[serde(default)]
+    pub max_len: Option<usize>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ReadStringResponse {
+    pub pid: u32,
+    pub addr_hex: String,
+    pub encoding: String,
+    pub value: String,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DumpModuleRequest {
+    pub pid: u32,
+    pub module: String,
+    pub out_path: String,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct DumpModuleResponse {
+    pub pid: u32,
+    pub start_hex: String,
+    pub requested_bytes: usize,
+    pub ok_bytes: usize,
+    pub failed_pages: usize,
+    pub sha256: String,
+    pub output_path: String,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct HwdbgCapsRequest {
+    pub pid: u32,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct HwdbgCapsResponse {
+    pub supported: bool,
+    pub arch: String,
+    pub breakpoint_slots: u8,
+    pub watchpoint_slots: u8,
+    pub debug_arch_version: u8,
+}

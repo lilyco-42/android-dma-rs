@@ -32,12 +32,15 @@ procfs-core = "0.18"
 rayon = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
 thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal"] }
 toml = { version = "1", default-features = false, features = ["std", "serde", "parse"] }
 tower-http = { version = "0.6", features = ["cors", "fs"] }
 utoipa = { version = "5", features = ["axum_extras"] }
 utoipa-scalar = { version = "0.3", features = ["axum"] }
+yaxpeax-arch = "0.3"
+yaxpeax-arm = { version = "0.5", default-features = false, features = ["std", "fmt"] }
 dma-proc = { path = "crates/dma-proc" }
 dma-scan = { path = "crates/dma-scan" }
 dma-inject = { path = "crates/dma-inject" }
