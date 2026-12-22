@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "android-dma": {
+      "command": "/home/user/code/android-dma-rs/target/release/android-dma-lilyco",
+      "args": ["--mcp"]
+    }
+  }
+}
