@@ -44,6 +44,9 @@ pub struct SkvmBytecode {
     pub encoded_len: u64,
     pub encrypted: bool,
     pub sha256: String,
+    pub seed: String,
+    pub decrypted_sha256: String,
+    pub low_bytes: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -146,7 +149,68 @@ fn parse_stub(view: &ElfView<'_>, stub: u64) -> Option<(u32, u64, u64)> {
     Some((index, table, dispatcher))
 }
 
-fn table_for(view: &ElfView<'_>, table_address: u64) -> Option<SkvmBytecode> {
+fn splitmix_finalize(mut x: u64) -> u64 {
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x ^= x >> 27;
+    x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^= x >> 31;
+    x
+}
+
+fn derive_seed(rva: u64, encoded_len: u64, integrity_key: u64) -> u64 {
+    const C1: u64 = 0xbf58_476d_1ce4_e5b9;
+    const C2: u64 = 0x94d0_49bb_1331_11eb;
+    let mut a = rva ^ (rva >> 30);
+    a = a.wrapping_mul(C1);
+    let mut b = encoded_len ^ 0x6675_6e63_7469_6f6e;
+    b ^= b >> 30;
+    b = b.wrapping_mul(C1);
+    a ^= a >> 27;
+    a = a.wrapping_mul(C2);
+    b ^= b >> 27;
+    b = b.wrapping_mul(C2);
+    let t = a ^ b;
+    let hash = (b ^ (t >> 31)) ^ a;
+    if hash == integrity_key {
+        0xa076_1d64_78bd_642f
+    } else {
+        splitmix_finalize(integrity_key ^ hash)
+    }
+}
+
+fn decrypt_stream(bytes: &[u8], rva: u64, seed: u64) -> Vec<u8> {
+    const GAMMA: u64 = 0x9e37_79b9_7f4a_7c15;
+    let mut out = Vec::with_capacity(bytes.len());
+    for (i, &byte) in bytes.iter().enumerate() {
+        let pos = rva + i as u64;
+        let block = pos >> 3;
+        let hash = splitmix_finalize(seed.wrapping_add(block.wrapping_mul(GAMMA)));
+        let key = ((hash >> ((pos & 7) * 8)) & 0xff) as u8;
+        out.push(byte ^ key);
+    }
+    out
+}
+
+fn vm_integrity_key(view: &ElfView<'_>) -> Option<u64> {
+    const GAMMA: u64 = 0x9e37_79b9_7f4a_7c15;
+    let raw = view.read_at(0x00d3_a760, 32)?;
+    let a = u64::from_le_bytes(raw[0..8].try_into().ok()?);
+    let b = u64::from_le_bytes(raw[8..16].try_into().ok()?);
+    let c = u64::from_le_bytes(raw[16..24].try_into().ok()?);
+    let d = u64::from_le_bytes(raw[24..32].try_into().ok()?);
+    let x = splitmix_finalize(a);
+    let x = splitmix_finalize(x ^ b ^ GAMMA);
+    let x = splitmix_finalize(x ^ c ^ GAMMA.wrapping_mul(2));
+    let x = x ^ GAMMA.wrapping_mul(3);
+    Some(if x == d {
+        0xd6e8_feb8_6659_fd93
+    } else {
+        splitmix_finalize(x ^ d)
+    })
+}
+
+fn table_for(view: &ElfView<'_>, table_address: u64, integrity_key: u64) -> Option<SkvmBytecode> {
     let rva = view.read_u64(table_address)?;
     let encoded_len = view.read_u64(table_address + 8)?;
     let bytes = view.read_at(rva, encoded_len as usize)?;
@@ -154,12 +218,18 @@ fn table_for(view: &ElfView<'_>, table_address: u64) -> Option<SkvmBytecode> {
         .iter()
         .filter(|b| !b.is_ascii_graphic() && !b.is_ascii_whitespace())
         .count();
+    let seed = derive_seed(rva, encoded_len, integrity_key);
+    let decrypted = decrypt_stream(bytes, rva, seed);
+    let low_bytes = decrypted.iter().filter(|b| **b <= 0x1f).count();
     Some(SkvmBytecode {
         table_address: format!("{table_address:#x}"),
         rva: format!("{rva:#x}"),
         encoded_len,
         encrypted: non_printable * 4 > bytes.len(),
         sha256: sha256_hex(bytes),
+        seed: format!("{seed:#x}"),
+        decrypted_sha256: sha256_hex(&decrypted),
+        low_bytes,
     })
 }
 
@@ -245,9 +315,10 @@ pub fn inspect_skvm(path: &str, extract_dir: Option<&str>) -> Result<SkvmReport,
         });
     }
 
+    let integrity_key = vm_integrity_key(&view).unwrap_or(0);
     let tables: Vec<SkvmBytecode> = table_addresses
         .iter()
-        .filter_map(|addr| table_for(&view, *addr))
+        .filter_map(|addr| table_for(&view, *addr, integrity_key))
         .collect();
     let bytecode = tables.first().cloned();
 
@@ -286,6 +357,15 @@ pub fn inspect_skvm(path: &str, extract_dir: Option<&str>) -> Result<SkvmReport,
                 fs::write(&out, bytes)
                     .map_err(|e| format!("failed to write {}: {e}", out.display()))?;
                 extracted.push(out.to_string_lossy().into_owned());
+                let seed = derive_seed(rva, table.encoded_len, integrity_key);
+                let decrypted = decrypt_stream(bytes, rva, seed);
+                let out = Path::new(dir).join(format!(
+                    "skvm-decrypted-{}.bin",
+                    table.rva.trim_start_matches("0x")
+                ));
+                fs::write(&out, &decrypted)
+                    .map_err(|e| format!("failed to write {}: {e}", out.display()))?;
+                extracted.push(out.to_string_lossy().into_owned());
             }
         }
     }
@@ -318,5 +398,14 @@ mod tests {
         assert_eq!(movz_w17_imm(0x5280f671), Some(0x7b3));
         assert_eq!(movk_w17_imm(0x72a00011), Some(0));
         assert_eq!(movz_w17_imm(0x5280f711), Some(0x7b8));
+    }
+
+    #[test]
+    fn derives_stream_seed_for_sy_tables() {
+        let key = 0xabee_f012_b757_1f76;
+        assert_eq!(derive_seed(0xd3bd70, 33483, key), 0x55a8_921f_1055_738d);
+        assert_eq!(derive_seed(0xd44044, 61849, key), 0x4e91_0a3b_7e13_8d85);
+        let dec = decrypt_stream(&[0x00; 8], 0xd3bd70, 0x55a8_921f_1055_738d);
+        assert_eq!(dec.len(), 8);
     }
 }
