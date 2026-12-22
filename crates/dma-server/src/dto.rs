@@ -159,3 +159,65 @@ pub struct TimeHookPlanResponse {
     pub target_hook_va_hex: String,
     pub aarch64_trampoline_hex: String,
 }
+
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct FuzzyInitRequest {
+    pub pid: u32,
+    /// `"i32"`, `"u32"`, `"i64"`, `"u64"`, `"f32"`, or `"f64"`.
+    pub value_type: String,
+    #[serde(default)]
+    pub max_candidates: Option<usize>,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct FuzzyRefineRequest {
+    pub pid: u32,
+    /// `"increased"`, `"decreased"`, `"changed"`, `"unchanged"`, `"in_range"`.
+    pub op: String,
+    #[serde(default)]
+    pub min: Option<f64>,
+    #[serde(default)]
+    pub max: Option<f64>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct FuzzyCandidateItem {
+    pub addr_hex: String,
+    pub value: f64,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct FuzzySessionResponse {
+    pub total_candidates: usize,
+    pub sample: Vec<FuzzyCandidateItem>,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PointerScanRequest {
+    pub pid: u32,
+    pub target_addr_hex: String,
+    #[serde(default)]
+    pub max_depth: Option<usize>,
+    #[serde(default)]
+    pub max_offset_hex: Option<String>,
+    #[serde(default)]
+    pub max_results: Option<usize>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct PointerChainItem {
+    pub module_name: String,
+    pub module_offset_hex: String,
+    pub offsets_hex: Vec<String>,
+    pub resolved_addr_hex: String,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct PointerScanResponse {
+    pub pid: u32,
+    pub count: usize,
+    pub chains: Vec<PointerChainItem>,
+}

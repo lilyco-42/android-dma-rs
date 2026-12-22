@@ -1,10 +1,12 @@
 //! Axum REST route handlers with OpenAPI 3.1 annotations.
 
 use crate::dto::{
-    ApiErrorBody, ElfRequest, ElfResponse, ExactScanRequest, HealthResponse, MapsRequest,
-    MapsResponse, MemReadRequest, MemReadResponse, ModuleItem, RegionItem, ScanHitItem,
-    ScanResponse, ScriptCheckRequest, ScriptCheckResponse, ScriptRunRequest, TimeHookPlanRequest,
-    TimeHookPlanResponse, XorScanRequest,
+    ApiErrorBody, ElfRequest, ElfResponse, ExactScanRequest, FuzzyCandidateItem, FuzzyInitRequest,
+    FuzzyRefineRequest, FuzzySessionResponse, HealthResponse, MapsRequest, MapsResponse,
+    MemReadRequest, MemReadResponse, ModuleItem, PointerChainItem, PointerScanRequest,
+    PointerScanResponse, RegionItem, ScanHitItem, ScanResponse, ScriptCheckRequest,
+    ScriptCheckResponse, ScriptRunRequest, TimeHookPlanRequest, TimeHookPlanResponse,
+    XorScanRequest,
 };
 use crate::AppState;
 use android_dma_rs::{list_heaps, DEFAULT_HEAP_ROOT};
@@ -15,9 +17,13 @@ use axum::Json;
 use dma_inject::{encode_aarch64_abs_jump, TimeScaleController};
 use dma_proc::elf::{resolve_symbol_in_file, ElfLayout};
 use dma_proc::{
-    read_process_maps, summarize_modules, IoMode, LinuxProcessMemory, ProcessMemory, RegionFilter,
+    read_process_maps, summarize_modules, IoMode, LinuxProcessMemory, PointerWidth, ProcessMemory,
+    RegionFilter,
 };
-use dma_scan::{scan_exact, scan_xor_known_u32, ExactQuery, TypedValue};
+use dma_scan::{
+    scan_exact, scan_pointer_chains, scan_xor_known_u32, ExactQuery, FuzzyCondition, FuzzySession,
+    PointerMap, PointerScanConfig, TypedValue, ValueType,
+};
 use dma_script::{inspect_capabilities, SecurityPolicy, SecurityTier, WorkflowScript};
 use std::collections::BTreeMap;
 use std::str::FromStr;
@@ -406,5 +412,191 @@ pub async fn time_hook_plan(
         scale: req.scale,
         target_hook_va_hex: format!("{va:#x}"),
         aarch64_trampoline_hex: hex::encode(stub),
+    }))
+}
+
+fn parse_value_type(s: &str) -> Result<ValueType, ApiError> {
+    match s.to_ascii_lowercase().as_str() {
+        "i8" => Ok(ValueType::I8),
+        "u8" => Ok(ValueType::U8),
+        "i16" => Ok(ValueType::I16),
+        "u16" => Ok(ValueType::U16),
+        "i32" => Ok(ValueType::I32),
+        "u32" => Ok(ValueType::U32),
+        "i64" => Ok(ValueType::I64),
+        "u64" => Ok(ValueType::U64),
+        "f32" => Ok(ValueType::F32),
+        "f64" => Ok(ValueType::F64),
+        other => Err(ApiError::bad_request(
+            "INVALID_TYPE",
+            format!("unsupported value_type `{other}`"),
+        )),
+    }
+}
+
+fn summarize_fuzzy(session: &FuzzySession) -> FuzzySessionResponse {
+    let sample = session
+        .candidates()
+        .iter()
+        .take(40)
+        .map(|e| FuzzyCandidateItem {
+            addr_hex: format!("{:#x}", e.addr),
+            value: e.value,
+        })
+        .collect();
+    FuzzySessionResponse {
+        total_candidates: session.len(),
+        sample,
+    }
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/scan/fuzzy/init",
+    request_body = FuzzyInitRequest,
+    responses((status = 200, body = FuzzySessionResponse), (status = 400, body = ApiErrorBody))
+)]
+pub async fn fuzzy_init(
+    State(state): State<AppState>,
+    Json(req): Json<FuzzyInitRequest>,
+) -> Result<Json<FuzzySessionResponse>, ApiError> {
+    SecurityPolicy::default()
+        .check_pid(req.pid)
+        .map_err(|e| ApiError::forbidden("PROTECTED_PID", e.to_string()))?;
+    let vtype = parse_value_type(&req.value_type)?;
+    let regions = read_process_maps(req.pid)
+        .map_err(|e| ApiError::bad_request("MAPS_READ", e.to_string()))?;
+    let filter = RegionFilter::readable_writable();
+    let target: Vec<_> = regions.into_iter().filter(|r| filter.matches(r)).collect();
+    let mem = LinuxProcessMemory::open_auto(req.pid);
+    let cap = req.max_candidates.unwrap_or(200_000).min(1_000_000);
+    let session = FuzzySession::initial_snapshot(&mem, &target, vtype, None, cap)
+        .map_err(|e| ApiError::bad_request("FUZZY_INIT", e.to_string()))?;
+    let summary = summarize_fuzzy(&session);
+    let mut guard = state
+        .fuzzy_session
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
+    *guard = Some(session);
+    Ok(Json(summary))
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/scan/fuzzy/refine",
+    request_body = FuzzyRefineRequest,
+    responses((status = 200, body = FuzzySessionResponse), (status = 400, body = ApiErrorBody))
+)]
+pub async fn fuzzy_refine(
+    State(state): State<AppState>,
+    Json(req): Json<FuzzyRefineRequest>,
+) -> Result<Json<FuzzySessionResponse>, ApiError> {
+    SecurityPolicy::default()
+        .check_pid(req.pid)
+        .map_err(|e| ApiError::forbidden("PROTECTED_PID", e.to_string()))?;
+    let cond = match req.op.to_ascii_lowercase().as_str() {
+        "increased" => FuzzyCondition::Increased,
+        "decreased" => FuzzyCondition::Decreased,
+        "changed" => FuzzyCondition::Changed,
+        "unchanged" => FuzzyCondition::Unchanged,
+        "in_range" => FuzzyCondition::InRange {
+            min: req.min.unwrap_or(0.0),
+            max: req.max.unwrap_or(f64::MAX),
+        },
+        other => {
+            return Err(ApiError::bad_request(
+                "INVALID_OP",
+                format!("unsupported fuzzy op `{other}`"),
+            ));
+        }
+    };
+    let mem = LinuxProcessMemory::open_auto(req.pid);
+    let mut guard = state
+        .fuzzy_session
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
+    let Some(session) = guard.as_mut() else {
+        return Err(ApiError::bad_request(
+            "NO_SESSION",
+            "no active fuzzy session; call /api/scan/fuzzy/init first",
+        ));
+    };
+    session
+        .refine(&mem, &cond)
+        .map_err(|e| ApiError::bad_request("FUZZY_REFINE", e.to_string()))?;
+    Ok(Json(summarize_fuzzy(session)))
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/scan/fuzzy/undo",
+    responses((status = 200, body = FuzzySessionResponse), (status = 400, body = ApiErrorBody))
+)]
+pub async fn fuzzy_undo(
+    State(state): State<AppState>,
+) -> Result<Json<FuzzySessionResponse>, ApiError> {
+    let mut guard = state
+        .fuzzy_session
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
+    let Some(session) = guard.as_mut() else {
+        return Err(ApiError::bad_request(
+            "NO_SESSION",
+            "no active fuzzy session",
+        ));
+    };
+    session
+        .undo()
+        .map_err(|e| ApiError::bad_request("FUZZY_UNDO", e.to_string()))?;
+    Ok(Json(summarize_fuzzy(session)))
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/scan/pointer",
+    request_body = PointerScanRequest,
+    responses((status = 200, body = PointerScanResponse), (status = 400, body = ApiErrorBody))
+)]
+pub async fn scan_pointer_handler(
+    Json(req): Json<PointerScanRequest>,
+) -> Result<Json<PointerScanResponse>, ApiError> {
+    SecurityPolicy::default()
+        .check_pid(req.pid)
+        .map_err(|e| ApiError::forbidden("PROTECTED_PID", e.to_string()))?;
+    let target_addr = parse_hex_u64(&req.target_addr_hex)?;
+    let max_offset = match req.max_offset_hex {
+        Some(ref s) => parse_hex_u64(s)?,
+        None => 0x1000,
+    };
+    let regions = read_process_maps(req.pid)
+        .map_err(|e| ApiError::bad_request("MAPS_READ", e.to_string()))?;
+    let filter = RegionFilter::readable_writable();
+    let rw_regions: Vec<_> = regions.into_iter().filter(|r| filter.matches(r)).collect();
+    let mem = LinuxProcessMemory::open_auto(req.pid);
+    let pmap = PointerMap::build(&mem, &rw_regions, PointerWidth::Bits64);
+    let chains = scan_pointer_chains(
+        &pmap,
+        &rw_regions,
+        target_addr,
+        &PointerScanConfig {
+            max_depth: req.max_depth.unwrap_or(3).min(5),
+            max_offset,
+            max_results: req.max_results.unwrap_or(64).min(256),
+            ptr_width: PointerWidth::Bits64,
+        },
+    );
+    let items: Vec<PointerChainItem> = chains
+        .into_iter()
+        .map(|c| PointerChainItem {
+            module_name: c.module_name,
+            module_offset_hex: format!("{:#x}", c.module_offset),
+            offsets_hex: c.offsets.iter().map(|o| format!("{o:#x}")).collect(),
+            resolved_addr_hex: format!("{:#x}", c.resolved_addr),
+        })
+        .collect();
+    Ok(Json(PointerScanResponse {
+        pid: req.pid,
+        count: items.len(),
+        chains: items,
     }))
 }
