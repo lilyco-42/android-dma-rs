@@ -5,7 +5,9 @@ pub mod routes;
 
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use dma_scan::FuzzySession;
 use std::path::PathBuf;
+use std::sync::{Arc, RwLock};
 use tower_http::cors::{Any, CorsLayer};
 use tower_http::services::ServeDir;
 use utoipa::OpenApi;
@@ -14,6 +16,7 @@ use utoipa_scalar::{Scalar, Servable};
 #[derive(Debug, Clone, Default)]
 pub struct AppState {
     pub i18n_path: Option<PathBuf>,
+    pub fuzzy_session: Arc<RwLock<Option<FuzzySession>>>,
 }
 
 #[derive(OpenApi)]
@@ -33,6 +36,10 @@ pub struct AppState {
         routes::mem_read,
         routes::scan_exact_handler,
         routes::scan_xor_handler,
+        routes::fuzzy_init,
+        routes::fuzzy_refine,
+        routes::fuzzy_undo,
+        routes::scan_pointer_handler,
         routes::script_check,
         routes::script_run,
         routes::time_hook_plan,
@@ -52,6 +59,13 @@ pub struct AppState {
         dto::ScanHitItem,
         dto::ScanResponse,
         dto::XorScanRequest,
+        dto::FuzzyInitRequest,
+        dto::FuzzyRefineRequest,
+        dto::FuzzyCandidateItem,
+        dto::FuzzySessionResponse,
+        dto::PointerScanRequest,
+        dto::PointerChainItem,
+        dto::PointerScanResponse,
         dto::ScriptCheckRequest,
         dto::ScriptCheckResponse,
         dto::ScriptRunRequest,
@@ -83,6 +97,10 @@ pub fn build_router(state: AppState, static_dir: Option<PathBuf>) -> Router {
         .route("/api/mem/read", post(routes::mem_read))
         .route("/api/scan/exact", post(routes::scan_exact_handler))
         .route("/api/scan/xor", post(routes::scan_xor_handler))
+        .route("/api/scan/fuzzy/init", post(routes::fuzzy_init))
+        .route("/api/scan/fuzzy/refine", post(routes::fuzzy_refine))
+        .route("/api/scan/fuzzy/undo", post(routes::fuzzy_undo))
+        .route("/api/scan/pointer", post(routes::scan_pointer_handler))
         .route("/api/script/check", post(routes::script_check))
         .route("/api/script/run", post(routes::script_run))
         .route("/api/time-hook/plan", post(routes::time_hook_plan))

@@ -83,5 +83,31 @@ export interface TimeHookPlanResponse {
   aarch64_trampoline_hex: string;
 }
 
+export interface ElfResponse {
+  is_64bit: boolean;
+  runtime_base_hex: string;
+  load_bias: string;
+  build_id: string | null;
+  segment_count: number;
+  symbol_va_hex: string | null;
+  symbol_rva_hex: string | null;
+}
+
+export interface FuzzySessionResponse {
+  total_candidates: number;
+  sample: Array<{ addr_hex: string; value: number }>;
+}
+
+export interface PointerScanResponse {
+  pid: number;
+  count: number;
+  chains: Array<{
+    module_name: string;
+    module_offset_hex: string;
+    offsets_hex: string[];
+    resolved_addr_hex: string;
+  }>;
+}
+
 export type I18nDict = Record<string, string>;
 export type I18nBundle = Record<ResolvedLang, I18nDict>;

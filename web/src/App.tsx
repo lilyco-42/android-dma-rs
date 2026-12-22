@@ -22,10 +22,13 @@ import {
 } from "lucide-react";
 import { FALLBACK_I18N } from "./i18n";
 import type {
+  ElfResponse,
+  FuzzySessionResponse,
   HealthResponse,
   HeapsResponse,
   I18nBundle,
   MapsResponse,
+  PointerScanResponse,
   PolicyResponse,
   ScanResponse,
   ScriptCheckResponse,
@@ -65,17 +68,29 @@ export function App() {
   const [heaps, setHeaps] = useState<HeapsResponse | null>(null);
   const [loading, setLoading] = useState(false);
 
-  // Maps state
+  // Maps & ELF state
   const [pidInput, setPidInput] = useState("");
   const [moduleFilter, setModuleFilter] = useState("");
   const [writableOnly, setWritableOnly] = useState(false);
   const [mapsResult, setMapsResult] = useState<MapsResponse | null>(null);
+  const [elfPath, setElfPath] = useState("/usr/lib/libc.so.6");
+  const [elfBase, setElfBase] = useState("0x7000000000");
+  const [elfSymbol, setElfSymbol] = useState("clock_gettime");
+  const [elfResult, setElfResult] = useState<ElfResponse | null>(null);
 
-  // Scan state
+  // Scan state (Exact / XOR / Fuzzy / Pointer)
   const [scanMode, setScanMode] = useState<"i32" | "u32" | "f32" | "aob" | "xor">("i32");
   const [scanValue, setScanValue] = useState("100");
   const [xorKey, setXorKey] = useState("0x5a3c9911");
   const [scanResult, setScanResult] = useState<ScanResponse | null>(null);
+  const [fuzzyType, setFuzzyType] = useState<"i32" | "u32" | "f32" | "i64">("i32");
+  const [fuzzyOp, setFuzzyOp] = useState<"increased" | "decreased" | "changed" | "unchanged">(
+    "changed",
+  );
+  const [fuzzyResult, setFuzzyResult] = useState<FuzzySessionResponse | null>(null);
+  const [ptrTarget, setPtrTarget] = useState("0x7000001000");
+  const [ptrDepth, setPtrDepth] = useState("2");
+  const [ptrResult, setPtrResult] = useState<PointerScanResponse | null>(null);
 
   // Script & Hook state
   const [scriptText, setScriptText] = useState(DEFAULT_WORKFLOW);
@@ -184,6 +199,96 @@ export function App() {
       setLoading(false);
     }
   }, [pidInput, health, scanMode, scanValue, xorKey]);
+
+  const runElf = useCallback(async () => {
+    setLoading(true);
+    try {
+      const res = await apiJson<ElfResponse>("/api/elf", {
+        method: "POST",
+        body: JSON.stringify({
+          path: elfPath.trim(),
+          runtime_base_hex: elfBase.trim(),
+          symbol: elfSymbol.trim() ? elfSymbol.trim() : null,
+        }),
+      });
+      setElfResult(res);
+    } catch (err) {
+      toast.error((err as Error).message);
+    } finally {
+      setLoading(false);
+    }
+  }, [elfPath, elfBase, elfSymbol]);
+
+  const runFuzzyInit = useCallback(async () => {
+    const pid = Number(pidInput || health?.pid || 0);
+    if (!pid) return;
+    setLoading(true);
+    try {
+      const res = await apiJson<FuzzySessionResponse>("/api/scan/fuzzy/init", {
+        method: "POST",
+        body: JSON.stringify({ pid, value_type: fuzzyType, max_candidates: 50000 }),
+      });
+      setFuzzyResult(res);
+    } catch (err) {
+      toast.error((err as Error).message);
+    } finally {
+      setLoading(false);
+    }
+  }, [pidInput, health, fuzzyType]);
+
+  const runFuzzyRefine = useCallback(async () => {
+    const pid = Number(pidInput || health?.pid || 0);
+    if (!pid) return;
+    setLoading(true);
+    try {
+      const res = await apiJson<FuzzySessionResponse>("/api/scan/fuzzy/refine", {
+        method: "POST",
+        body: JSON.stringify({ pid, op: fuzzyOp }),
+      });
+      setFuzzyResult(res);
+    } catch (err) {
+      toast.error((err as Error).message);
+    } finally {
+      setLoading(false);
+    }
+  }, [pidInput, health, fuzzyOp]);
+
+  const runFuzzyUndo = useCallback(async () => {
+    setLoading(true);
+    try {
+      const res = await apiJson<FuzzySessionResponse>("/api/scan/fuzzy/undo", {
+        method: "POST",
+      });
+      setFuzzyResult(res);
+    } catch (err) {
+      toast.error((err as Error).message);
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  const runPointerScan = useCallback(async () => {
+    const pid = Number(pidInput || health?.pid || 0);
+    if (!pid) return;
+    setLoading(true);
+    try {
+      const res = await apiJson<PointerScanResponse>("/api/scan/pointer", {
+        method: "POST",
+        body: JSON.stringify({
+          pid,
+          target_addr_hex: ptrTarget.trim(),
+          max_depth: Number(ptrDepth) || 2,
+          max_offset_hex: "0x1000",
+          max_results: 32,
+        }),
+      });
+      setPtrResult(res);
+    } catch (err) {
+      toast.error((err as Error).message);
+    } finally {
+      setLoading(false);
+    }
+  }, [pidInput, health, ptrTarget, ptrDepth]);
 
   const runScriptCheck = useCallback(async () => {
     setLoading(true);
@@ -579,6 +684,52 @@ export function App() {
                   </div>
                 </div>
               )}
+
+              {/* ELF Load Bias & Symbol Offset Resolver */}
+              <div className="rounded-xl border border-border bg-card p-4 space-y-3">
+                <div className="text-sm font-semibold">{t("elf_title")}</div>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  <input
+                    data-testid="elf-path-input"
+                    type="text"
+                    value={elfPath}
+                    onChange={(e) => setElfPath(e.target.value)}
+                    placeholder="/system/lib64/libc.so"
+                    className="min-h-11 px-3 rounded-lg border border-input bg-background text-base font-mono"
+                  />
+                  <input
+                    type="text"
+                    value={elfBase}
+                    onChange={(e) => setElfBase(e.target.value)}
+                    placeholder="0x7000000000"
+                    className="min-h-11 px-3 rounded-lg border border-input bg-background text-base font-mono"
+                  />
+                  <input
+                    type="text"
+                    value={elfSymbol}
+                    onChange={(e) => setElfSymbol(e.target.value)}
+                    placeholder="clock_gettime"
+                    className="min-h-11 px-3 rounded-lg border border-input bg-background text-base font-mono"
+                  />
+                </div>
+                <button
+                  type="button"
+                  data-testid="btn-calc-elf"
+                  onClick={() => void runElf()}
+                  disabled={loading}
+                  className="min-h-11 px-4 rounded-lg bg-secondary text-secondary-foreground border border-border text-sm font-medium hover:bg-accent"
+                >
+                  {t("btn_calc_elf")}
+                </button>
+                {elfResult && (
+                  <pre
+                    data-testid="elf-result"
+                    className="p-3 rounded-lg bg-muted text-xs overflow-x-auto"
+                  >
+                    {JSON.stringify(elfResult, null, 2)}
+                  </pre>
+                )}
+              </div>
             </section>
           )}
 
@@ -671,6 +822,114 @@ export function App() {
                   </div>
                 </div>
               )}
+
+              {/* Stateful Fuzzy Scanner + Multi-Level Pointer Scanner */}
+              <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+                <div className="rounded-xl border border-border bg-card p-4 space-y-3">
+                  <div className="text-sm font-semibold">{t("fuzzy_title")}</div>
+                  <div className="flex flex-wrap gap-2">
+                    <select
+                      value={fuzzyType}
+                      onChange={(e) =>
+                        setFuzzyType(e.target.value as "i32" | "u32" | "f32" | "i64")
+                      }
+                      className="min-h-11 px-3 rounded-lg border border-input bg-background text-base sm:text-sm"
+                    >
+                      <option value="i32">i32</option>
+                      <option value="u32">u32</option>
+                      <option value="f32">f32</option>
+                      <option value="i64">i64</option>
+                    </select>
+                    <select
+                      value={fuzzyOp}
+                      onChange={(e) =>
+                        setFuzzyOp(
+                          e.target.value as "increased" | "decreased" | "changed" | "unchanged",
+                        )
+                      }
+                      className="min-h-11 px-3 rounded-lg border border-input bg-background text-base sm:text-sm"
+                    >
+                      <option value="changed">Changed</option>
+                      <option value="unchanged">Unchanged</option>
+                      <option value="increased">Increased</option>
+                      <option value="decreased">Decreased</option>
+                    </select>
+                  </div>
+                  <div className="flex flex-wrap gap-2">
+                    <button
+                      type="button"
+                      data-testid="btn-fuzzy-init"
+                      onClick={() => void runFuzzyInit()}
+                      disabled={loading}
+                      className="min-h-11 px-3 rounded-lg bg-primary text-primary-foreground text-sm font-medium"
+                    >
+                      {t("btn_fuzzy_init")}
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="btn-fuzzy-refine"
+                      onClick={() => void runFuzzyRefine()}
+                      disabled={loading}
+                      className="min-h-11 px-3 rounded-lg border border-border bg-secondary text-secondary-foreground text-sm font-medium"
+                    >
+                      {t("btn_fuzzy_refine")}
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="btn-fuzzy-undo"
+                      onClick={() => void runFuzzyUndo()}
+                      disabled={loading}
+                      className="min-h-11 px-3 rounded-lg border border-border bg-card text-sm font-medium"
+                    >
+                      {t("btn_fuzzy_undo")}
+                    </button>
+                  </div>
+                  {fuzzyResult && (
+                    <div
+                      className="text-xs font-mono text-muted-foreground"
+                      data-testid="fuzzy-summary"
+                    >
+                      candidates={fuzzyResult.total_candidates} (showing {fuzzyResult.sample.length}
+                      )
+                    </div>
+                  )}
+                </div>
+
+                <div className="rounded-xl border border-border bg-card p-4 space-y-3">
+                  <div className="text-sm font-semibold">{t("ptr_title")}</div>
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                    <input
+                      type="text"
+                      value={ptrTarget}
+                      onChange={(e) => setPtrTarget(e.target.value)}
+                      placeholder="0x7000001000"
+                      className="sm:col-span-2 min-h-11 px-3 rounded-lg border border-input bg-background text-base font-mono"
+                    />
+                    <input
+                      type="number"
+                      min={1}
+                      max={5}
+                      value={ptrDepth}
+                      onChange={(e) => setPtrDepth(e.target.value)}
+                      className="min-h-11 px-3 rounded-lg border border-input bg-background text-base"
+                    />
+                  </div>
+                  <button
+                    type="button"
+                    data-testid="btn-ptr-scan"
+                    onClick={() => void runPointerScan()}
+                    disabled={loading}
+                    className="min-h-11 px-4 rounded-lg bg-secondary text-secondary-foreground border border-border text-sm font-medium hover:bg-accent"
+                  >
+                    {t("btn_ptr_scan")}
+                  </button>
+                  {ptrResult && (
+                    <pre className="p-3 rounded-lg bg-muted text-xs overflow-x-auto max-h-48">
+                      {JSON.stringify(ptrResult, null, 2)}
+                    </pre>
+                  )}
+                </div>
+              </div>
             </section>
           )}
 
